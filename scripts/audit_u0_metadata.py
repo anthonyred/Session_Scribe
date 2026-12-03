@@ -18,6 +18,8 @@ import subprocess
 # Ensure repo root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from scribe_core.subprocess_utils import run_hidden
+
 def get_api_key() -> str:
     key = os.environ.get("NVIDIA_API_KEY", "").strip()
     if not key and os.path.exists(".env"):
@@ -165,7 +167,7 @@ def audit_nvidia_smi():
         "--format=csv,noheader,nounits",
     ]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        p = run_hidden(cmd, capture_output=True, text=True, check=True)
         out = p.stdout.strip()
         print(f"  Query executed successfully: cmd={cmd}")
         print(f"  Output reading: '{out}'")

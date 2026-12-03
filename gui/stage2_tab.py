@@ -41,6 +41,8 @@ from scribe_core.event_paths import (
     load_glossary,
     manifest_belongs_to_event,
     proposed_event_root,
+    resolve_clip_media_path,
+    resolve_media_path_in_event,
 )
 
 from .event_context import EventContext
@@ -63,6 +65,7 @@ class Stage2Tab(ScrollableTab):
         super().__init__(parent)
         self.ctx = ctx
         self.status_callback = status_callback or (lambda msg: None)
+        self._owns_vault = vault is None
         self.vault = vault or VoiceVault()
 
         self.time_parser = TimeParser()
@@ -86,6 +89,14 @@ class Stage2Tab(ScrollableTab):
         self._build_ui()
         self.ctx.bind_change(self._on_context_change)
         self._on_context_change()
+
+    def destroy(self):
+        if getattr(self, "_owns_vault", False) and getattr(self, "vault", None) is not None:
+            try:
+                self.vault.close()
+            except Exception:
+                pass
+        super().destroy()
 
     def _build_ui(self):
         # All content packed into self.inner (the scrollable canvas child).
@@ -1323,6 +1334,7 @@ class Stage2Tab(ScrollableTab):
             try:
                 res = self.separator.separate(paths["data"], paths["scribe"])
                 if res.success:
+                    self._sync_loaded_media_paths(paths)
                     messagebox.showinfo("Separation Success", res.message)
                     self.sep_status_var.set("Separation complete and verified! Move log written.")
                     self.btn_confirm_move.configure(state=tk.DISABLED)
@@ -1351,11 +1363,79 @@ class Stage2Tab(ScrollableTab):
 
             res = self.separator.undo(paths["scribe"])
             if res.success:
+                self._sync_loaded_media_paths(paths)
                 messagebox.showinfo("Undo Complete", res.message)
                 self.sep_status_var.set(res.message)
                 self.btn_confirm_move.configure(state=tk.DISABLED)
             else:
                 messagebox.showerror("Undo Error", res.message)
+
+    def _sync_loaded_media_paths(self, paths: dict) -> None:
+        """Re-resolve in-memory clip/photo paths and sync existing manifest.json after media moves."""
+        event_root = paths.get("event_root", "")
+        if not event_root:
+            return
+
+        for c in self.clips:
+            resolved = resolve_media_path_in_event(c.filepath, c.filename, event_root, subfolder="Videos")
+            if resolved:
+                c.filepath = resolved
+        for p in self.photos:
+            resolved = resolve_media_path_in_event(p.filepath, p.filename, event_root, subfolder="Photos")
+            if resolved:
+                p.filepath = resolved
+        for p in self.unassigned_photos:
+            resolved = resolve_media_path_in_event(p.filepath, p.filename, event_root, subfolder="Photos")
+            if resolved:
+                p.filepath = resolved
+        for s in self.sessions:
+            for c in s.clips:
+                resolved = resolve_media_path_in_event(c.filepath, c.filename, event_root, subfolder="Videos")
+                if resolved:
+                    c.filepath = resolved
+            for p in s.photos:
+                resolved = resolve_media_path_in_event(p.filepath, p.filename, event_root, subfolder="Photos")
+                if resolved:
+                    p.filepath = resolved
+
+        manifest_path = paths.get("manifest", "")
+        if not manifest_path or not os.path.isfile(manifest_path):
+            return
+        if self.sessions:
+            self._save_manifest_quiet()
+            return
+        try:
+            data = ManifestManager.load_manifest(manifest_path)
+            if not manifest_belongs_to_event(data, manifest_path, event_root):
+                return
+            changed = False
+            for sess in data.get("sessions", []):
+                for c in sess.get("clips", []):
+                    resolved = resolve_clip_media_path(c, event_root)
+                    if resolved and resolved != c.get("path"):
+                        c["path"] = resolved
+                        changed = True
+                for p in sess.get("photos", []):
+                    resolved = resolve_media_path_in_event(
+                        p.get("path", ""), p.get("name", ""), event_root, subfolder="Photos"
+                    )
+                    if resolved and resolved != p.get("path"):
+                        p["path"] = resolved
+                        changed = True
+            for p in data.get("unassigned_photos", []):
+                resolved = resolve_media_path_in_event(
+                    p.get("path", ""), p.get("name", ""), event_root, subfolder="Photos"
+                )
+                if resolved and resolved != p.get("path"):
+                    p["path"] = resolved
+                    changed = True
+            if changed:
+                data["event_root"] = os.path.normpath(event_root)
+                with open(manifest_path, "w", encoding="utf-8") as mf:
+                    json.dump(data, mf, indent=2, ensure_ascii=False)
+                self.ctx.notify_manifest_saved()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Session detection
@@ -1369,10 +1449,11 @@ class Stage2Tab(ScrollableTab):
         videos_dir = paths["videos"]   # data\Videos\
         photos_dir = paths["photos"]   # data\Photos\
 
-        # Prefer data\Videos\ (post-separation); fall back to flat data\ (pre-separation).
-        if os.path.isdir(videos_dir):
+        has_videos_dir = os.path.isdir(videos_dir) and self._data_dir_has_videos(videos_dir)
+        has_data_videos = os.path.isdir(data_dir) and self._data_dir_has_videos(data_dir)
+        if has_videos_dir:
             effective_videos_dir = videos_dir
-        elif os.path.isdir(data_dir) and self._data_dir_has_videos(data_dir):
+        elif has_data_videos:
             effective_videos_dir = data_dir
         else:
             self.sep_status_var.set(
@@ -1397,16 +1478,32 @@ class Stage2Tab(ScrollableTab):
 
         threading.Thread(
             target=self._detect_thread_worker,
-            args=(effective_videos_dir, effective_photos_dir, mapping_dict, default_mode),
+            args=(effective_videos_dir, effective_photos_dir, mapping_dict, default_mode, data_dir),
             daemon=True,
         ).start()
 
-    def _detect_thread_worker(self, videos_dir: str, photos_dir: str, mapping_dict: dict, default_mode: str):
+    def _detect_thread_worker(
+        self,
+        videos_dir: str,
+        photos_dir: str,
+        mapping_dict: dict,
+        default_mode: str,
+        fallback_data_dir: str = "",
+    ):
         try:
-            video_files = [f for f in os.listdir(videos_dir) if self.separator.classify_extension(f) == "video"]
+            seen_videos = {}
+            for scan_dir in [videos_dir, fallback_data_dir]:
+                if not scan_dir or not os.path.isdir(scan_dir):
+                    continue
+                for f in os.listdir(scan_dir):
+                    full_p = os.path.join(scan_dir, f)
+                    if os.path.isfile(full_p) and self.separator.classify_extension(f) == "video":
+                        key = f.lower()
+                        if key not in seen_videos:
+                            seen_videos[key] = (f, full_p)
+
             clips = []
-            for f in video_files:
-                p = os.path.join(videos_dir, f)
+            for f, p in sorted(seen_videos.values(), key=lambda item: item[0].lower()):
                 dt, src = self.time_parser.get_timestamp(p, is_photo=False)
                 dur = self.clip_probe.get_duration(p)
                 end_dt = dt + timedelta(seconds=dur)
@@ -1434,20 +1531,28 @@ class Stage2Tab(ScrollableTab):
                 mapping_dict=mapping_dict,
             )
 
+            seen_photos = {}
+            for scan_dir in [photos_dir, fallback_data_dir]:
+                if not scan_dir or not os.path.isdir(scan_dir):
+                    continue
+                for f in os.listdir(scan_dir):
+                    full_p = os.path.join(scan_dir, f)
+                    if os.path.isfile(full_p) and self.separator.classify_extension(f) == "photo":
+                        key = f.lower()
+                        if key not in seen_photos:
+                            seen_photos[key] = (f, full_p)
+
             photos = []
-            if os.path.exists(photos_dir):
-                photo_files = [f for f in os.listdir(photos_dir) if self.separator.classify_extension(f) == "photo"]
-                for f in photo_files:
-                    p = os.path.join(photos_dir, f)
-                    dt, src = self.time_parser.get_timestamp(p, is_photo=True)
-                    photos.append(
-                        PhotoInfo(
-                            filename=f,
-                            filepath=p,
-                            timestamp=dt,
-                            time_source=src,
-                        )
+            for f, p in sorted(seen_photos.values(), key=lambda item: item[0].lower()):
+                dt, src = self.time_parser.get_timestamp(p, is_photo=True)
+                photos.append(
+                    PhotoInfo(
+                        filename=f,
+                        filepath=p,
+                        timestamp=dt,
+                        time_source=src,
                     )
+                )
 
             sessions, unassigned = grouper.assign_photos(photos, sessions)
 
@@ -1574,6 +1679,7 @@ class Stage2Tab(ScrollableTab):
             "photo_grace_seconds": self.grace_min_var.get() * 60.0,
         }
         try:
+            self._normalize_session_paths(paths)
             ManifestManager.save_manifest(
                 scribe_dir=paths["scribe"],
                 event=event,
@@ -1585,6 +1691,29 @@ class Stage2Tab(ScrollableTab):
             self.ctx.notify_manifest_saved()
         except Exception:
             pass
+
+    def _normalize_session_paths(self, paths: dict) -> None:
+        """Ensure in-memory clip and photo paths reflect their actual on-disk locations under event_root."""
+        event_root = paths.get("event_root", "")
+        if not event_root:
+            return
+        for c in self.clips:
+            resolved = resolve_media_path_in_event(c.filepath, c.filename, event_root, subfolder="Videos")
+            if resolved:
+                c.filepath = resolved
+        for p in self.unassigned_photos:
+            resolved = resolve_media_path_in_event(p.filepath, p.filename, event_root, subfolder="Photos")
+            if resolved:
+                p.filepath = resolved
+        for s in self.sessions:
+            for c in s.clips:
+                resolved = resolve_media_path_in_event(c.filepath, c.filename, event_root, subfolder="Videos")
+                if resolved:
+                    c.filepath = resolved
+            for p in s.photos:
+                resolved = resolve_media_path_in_event(p.filepath, p.filename, event_root, subfolder="Photos")
+                if resolved:
+                    p.filepath = resolved
 
     def _open_roster_dialog(self):
         """Open the speaker roster dialog for the selected session."""
@@ -1831,6 +1960,7 @@ class Stage2Tab(ScrollableTab):
         }
 
         try:
+            self._normalize_session_paths(paths)
             path, warns = ManifestManager.save_manifest(
                 scribe_dir=paths["scribe"],
                 event=event,

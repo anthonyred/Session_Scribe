@@ -23,8 +23,15 @@ from gui import theme
 class TestPartBDialogsAndVaultUnification(unittest.TestCase):
     """Test suite for Part B requirements."""
 
+    _subproc_run = None
+
     @classmethod
     def setUpClass(cls):
+        if os.environ.get("_SS_ISOLATE_DIALOG_SUITES") == "1" and os.environ.get("_SS_IN_UI_SUBPROC") != "1":
+            from tests.conftest import run_isolated_pytest_suite
+            cls._subproc_run = run_isolated_pytest_suite(os.path.abspath(__file__))
+            cls.root = None
+            return
         try:
             cls.root = tk.Tk()
             cls.root.withdraw()
@@ -34,17 +41,36 @@ class TestPartBDialogsAndVaultUnification(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls._subproc_run is not None:
+            cls._subproc_run = None
+            return
         if cls.root is not None:
             cls.root.destroy()
 
+    def _maybe_assert_subproc(self, test_name: str) -> bool:
+        res = getattr(self.__class__, "_subproc_run", None)
+        if res is None:
+            return False
+        rc, outcomes, combined = res
+        outcome = outcomes.get(test_name)
+        self.assertEqual(rc, 0, f"Isolated UI subprocess failed (rc={rc}):\n{combined[-2000:]}")
+        self.assertEqual(outcome, "PASSED", f"{test_name} did not pass in subprocess (outcome={outcome}):\n{combined[-2000:]}")
+        return True
+
     def setUp(self):
+        if getattr(self.__class__, "_subproc_run", None) is not None:
+            return
         self.temp_dir = tempfile.mkdtemp()
 
     def tearDown(self):
+        if getattr(self.__class__, "_subproc_run", None) is not None:
+            return
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_vault_chip_state_unification_multi_chip(self):
         """All vault chips listening to a VoiceVault must update together on lock/unlock."""
+        if self._maybe_assert_subproc("test_vault_chip_state_unification_multi_chip"):
+            return
         if self.root is None:
             self.skipTest("No Tk display available")
 
@@ -81,9 +107,12 @@ class TestPartBDialogsAndVaultUnification(unittest.TestCase):
 
         chip1.destroy()
         chip2.destroy()
+        vault.close()
 
     def test_message_bar_dynamic_wrapping_on_configure(self):
         """MessageBar must automatically adjust wraplength when its width changes."""
+        if self._maybe_assert_subproc("test_message_bar_dynamic_wrapping_on_configure"):
+            return
         if self.root is None:
             self.skipTest("No Tk display available")
 
@@ -113,6 +142,8 @@ class TestPartBDialogsAndVaultUnification(unittest.TestCase):
 
     def test_roster_dialog_resizability_and_wraplength(self):
         """RosterDialog must be resizable, have minimum dimensions >= (620, 500), and wrap labels."""
+        if self._maybe_assert_subproc("test_roster_dialog_resizability_and_wraplength"):
+            return
         if self.root is None:
             self.skipTest("No Tk display available")
 
@@ -146,6 +177,8 @@ class TestPartBDialogsAndVaultUnification(unittest.TestCase):
 
     def test_vault_dialogs_resizability_and_minsize(self):
         """UnlockVaultDialog and InitializeVaultDialog must be resizable with minimum dimensions."""
+        if self._maybe_assert_subproc("test_vault_dialogs_resizability_and_minsize"):
+            return
         if self.root is None:
             self.skipTest("No Tk display available")
 
@@ -173,9 +206,12 @@ class TestPartBDialogsAndVaultUnification(unittest.TestCase):
         self.assertGreaterEqual(mw, 400)
         self.assertGreaterEqual(mh, 320)
         dlg_init.destroy()
+        vault.close()
 
     def test_all_audited_dialogs_labels_fit_container(self):
         """Audit all dialogs to ensure no label width exceeds container width."""
+        if self._maybe_assert_subproc("test_all_audited_dialogs_labels_fit_container"):
+            return
         if self.root is None:
             self.skipTest("No Tk display available")
 

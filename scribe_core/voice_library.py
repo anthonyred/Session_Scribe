@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from scribe_core.subprocess_utils import run_hidden
+
 import numpy as np
 if not hasattr(np, "NaN"):
     np.NaN = np.nan
@@ -571,7 +573,7 @@ class VoiceLibrary:
             target_wav,
         ])
 
-        proc = subprocess.run(ffmpeg_cmd, capture_output=True, text=True)
+        proc = run_hidden(ffmpeg_cmd, capture_output=True, text=True)
         if proc.returncode != 0 or not os.path.isfile(target_wav):
             raise RuntimeError(f"FFmpeg failed to extract sample: {proc.stderr}")
 

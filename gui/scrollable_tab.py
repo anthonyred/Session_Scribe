@@ -394,6 +394,12 @@ class ScrollableTab(ttk.Frame):
             (0, 0), window=self.inner, anchor="nw"
         )
 
+        # ---- Geometry cache / debounce state ----
+        self._last_canvas_w = -1
+        self._last_canvas_h = -1
+        self._last_scrollregion = None
+        self._inner_cfg_after_id = None
+
         # ---- Events ----
         self.inner.bind("<Configure>", self._on_inner_configure)
         self._canvas.bind("<Configure>", self._on_canvas_configure)
@@ -440,24 +446,51 @@ class ScrollableTab(ttk.Frame):
     # ------------------------------------------------------------------
 
     def _on_inner_configure(self, _event=None):
-        """Update scroll region height when inner content expands/contracts."""
-        canvas_w = self._canvas.winfo_width()
-        canvas_h = self._canvas.winfo_height()
-        req_h = self.inner.winfo_reqheight()
-        self._canvas.configure(scrollregion=(0, 0, max(1, canvas_w), max(req_h, canvas_h)))
-        self._update_hbar()
+        """Coalesce inner frame configure events before recomputing scrollregion."""
+        if self._inner_cfg_after_id is not None:
+            return
+        try:
+            self._inner_cfg_after_id = self.after(16, self._apply_scrollregion)
+        except Exception:
+            self._apply_scrollregion()
+
+    def _apply_scrollregion(self):
+        self._inner_cfg_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+            canvas_w = self._canvas.winfo_width()
+            canvas_h = self._canvas.winfo_height()
+            req_h = self.inner.winfo_reqheight()
+            sr = (0, 0, max(1, canvas_w), max(req_h, canvas_h))
+            if sr != self._last_scrollregion:
+                self._last_scrollregion = sr
+                self._canvas.configure(scrollregion=sr)
+            self._update_hbar(canvas_w)
+        except Exception:
+            pass
 
     def _on_canvas_configure(self, event):
-        """Fit inner frame strictly to canvas width so content scales with window."""
-        self._canvas.itemconfigure(self._inner_id, width=event.width)
+        """Fit inner frame strictly to canvas width so content scales cleanly without churn."""
+        w = int(getattr(event, "width", 0) or 0)
+        h = int(getattr(event, "height", 0) or 0)
+        if w != self._last_canvas_w:
+            self._last_canvas_w = w
+            self._canvas.itemconfigure(self._inner_id, width=w)
+        if h != self._last_canvas_h:
+            self._last_canvas_h = h
         req_h = self.inner.winfo_reqheight()
-        self._canvas.configure(scrollregion=(0, 0, max(1, event.width), max(req_h, event.height)))
-        self._update_hbar()
+        sr = (0, 0, max(1, w), max(req_h, h))
+        if sr != self._last_scrollregion:
+            self._last_scrollregion = sr
+            self._canvas.configure(scrollregion=sr)
+        self._update_hbar(w)
 
-    def _update_hbar(self):
+    def _update_hbar(self, canvas_w: int | None = None):
         """Show the horizontal scrollbar only when content is wider than canvas."""
-        canvas_w = self._canvas.winfo_width()
-        inner_w  = self.inner.winfo_reqwidth()
+        if canvas_w is None:
+            canvas_w = self._canvas.winfo_width()
+        inner_w = self.inner.winfo_reqwidth()
         needs_hbar = inner_w > canvas_w > 0
         if needs_hbar and not self._hbar_visible:
             self._hbar.grid(row=1, column=0, sticky="ew")

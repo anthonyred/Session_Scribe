@@ -275,7 +275,14 @@ class TestStage3CompareIntegration(unittest.TestCase):
         self.ctx.event_name_var.set("GUI Test Event")
         self.ctx.event_date_var.set("2026-11-17")
 
-        self.vault = VoiceVault(keys_dir=os.path.join(self.temp_dir, "keys"))
+        self.vault = VoiceVault(
+            keys_dir=os.path.join(self.temp_dir, "keys"),
+            time_cost=1,
+            memory_cost=1024,
+            parallelism=2,
+        )
+        ok, _ = self.vault.initialize("velvet galaxy timber pebble hazard canyon")
+        self.assertTrue(ok)
         self.tab = Stage3Tab(self.root, ctx=self.ctx, vault=self.vault)
         self.tab._load_manifest(silent=True)
         self.root.update()

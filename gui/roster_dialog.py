@@ -27,6 +27,7 @@ from scribe_core.multi_speaker import (
     stop_voice_sample,
     sanitize_filename,
 )
+from scribe_core.event_paths import resolve_clip_media_path
 from . import theme
 
 
@@ -70,17 +71,14 @@ class RosterDialog(tk.Toplevel):
 
         self._build_ui()
         self._refresh_table()
-        self.bind("<Configure>", self._on_dialog_configure)
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: self.lbl_explanation.configure(wraplength=max(200, w - 64))
+            if hasattr(self, "lbl_explanation") and self.lbl_explanation.winfo_exists()
+            else None,
+        )
         self.bind("<Escape>", lambda _e: self.destroy())
         theme.center_dialog(self, parent, width=760, height=640, min_width=620, min_height=520)
-
-    def _on_dialog_configure(self, event) -> None:
-        if event.widget == self:
-            avail = max(200, event.width - 64)
-            if hasattr(self, "lbl_explanation") and self.lbl_explanation.winfo_exists():
-                self.lbl_explanation.configure(wraplength=avail)
-            if hasattr(self, "_canvas") and hasattr(self, "_win_id"):
-                self._canvas.itemconfig(self._win_id, width=max(200, event.width - 24))
 
     def _build_ui(self):
         # Bottom Dialog buttons (pinned to bottom outside canvas so they never clip or scroll away)
@@ -100,12 +98,21 @@ class RosterDialog(tk.Toplevel):
         container = tk.Frame(self._canvas, bg=theme.COLOR_APP_BG, padx=16, pady=12)
         self._win_id = self._canvas.create_window((0, 0), window=container, anchor="nw")
 
+        last_cw = [-1]
+        last_sr = [None]
+
         def _on_canvas_resize(event):
-            self._canvas.itemconfig(self._win_id, width=event.width)
+            w = int(getattr(event, "width", 0) or 0)
+            if w > 1 and w != last_cw[0]:
+                last_cw[0] = w
+                self._canvas.itemconfig(self._win_id, width=w)
         self._canvas.bind("<Configure>", _on_canvas_resize)
 
         def _on_container_resize(_event):
-            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+            sr = self._canvas.bbox("all")
+            if sr and sr != last_sr[0]:
+                last_sr[0] = sr
+                self._canvas.configure(scrollregion=sr)
         container.bind("<Configure>", _on_container_resize)
 
         # Attach universal scroller (smooth touchpad deltas, Shift-wheel, keyboard nav, touch/drag pan)
@@ -193,7 +200,7 @@ class RosterDialog(tk.Toplevel):
         self.btn_remove = ttk.Button(btn_row, text="Remove", command=self._remove_speaker, state=tk.DISABLED)
         self.btn_remove.pack(side=tk.LEFT, padx=4)
 
-        # Voice sample management row
+        # Voice sample management rows (two rows prevent button clipping at high scaling)
         sample_card = ttk.LabelFrame(table_card, text=" Voice Sample Tools ", padding=8)
         sample_card.pack(fill=tk.X, pady=(4, 0))
 
@@ -203,22 +210,25 @@ class RosterDialog(tk.Toplevel):
         self.btn_import_sample = ttk.Button(
             sample_btn_row, text="Upload Audio / WAV...", command=self._upload_sample_file, state=tk.DISABLED
         )
-        self.btn_import_sample.pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_import_sample.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_extract_clip = ttk.Button(
             sample_btn_row, text="Extract from Event Clip...", command=self._open_extract_dialog, state=tk.DISABLED
         )
         self.btn_extract_clip.pack(side=tk.LEFT, padx=4)
 
+        sample_play_row = ttk.Frame(sample_card)
+        sample_play_row.pack(fill=tk.X, pady=(4, 0))
+
         self.btn_play_sample = ttk.Button(
-            sample_btn_row, text="▶ Play Sample", command=self._play_sample, state=tk.DISABLED
+            sample_play_row, text="▶ Play Sample", command=self._play_sample, state=tk.DISABLED
         )
-        self.btn_play_sample.pack(side=tk.LEFT, padx=4)
+        self.btn_play_sample.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_stop_sample = ttk.Button(
-            sample_btn_row, text="■ Stop", command=stop_voice_sample
+            sample_play_row, text="■ Stop", command=stop_voice_sample
         )
-        self.btn_stop_sample.pack(side=tk.LEFT, padx=2)
+        self.btn_stop_sample.pack(side=tk.LEFT, padx=4)
 
         # Privacy Notice Banner
         privacy_bar = theme.MessageBar(
@@ -408,17 +418,17 @@ class RosterDialog(tk.Toplevel):
         dur_sb = ttk.Spinbox(f, from_=3.0, to=30.0, increment=1.0, textvariable=dur_var, width=10)
         dur_sb.pack(anchor=tk.W, pady=(2, 12))
 
-        def _on_extract_cfg(e):
-            if e.widget == d:
-                lbl_dur.configure(wraplength=max(200, e.width - 40))
-        d.bind("<Configure>", _on_extract_cfg)
+        theme.bind_debounced_width_configure(
+            d,
+            lambda w: lbl_dur.configure(wraplength=max(200, w - 40)) if lbl_dur.winfo_exists() else None,
+        )
 
         def on_extract():
             chosen_clip = clip_var.get()
             target_path = ""
             for c in self.available_clips:
                 if c.get("name") == chosen_clip:
-                    target_path = c.get("path", "")
+                    target_path = resolve_clip_media_path(c, self.event_root) or c.get("path", "")
                     break
             if not target_path or not os.path.isfile(target_path):
                 messagebox.showerror("Error", f"Clip file not found: {target_path}", parent=d)

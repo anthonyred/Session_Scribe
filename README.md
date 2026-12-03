@@ -13,8 +13,9 @@ Session Scribe is designed for conference organizers, videographers, and content
 - **Compute Zone Privacy Isolation & Anonymous Attributions:** Compute-zone files (`manifest.json`, `clip_state.json`) store only sequential event aliases (`S01`, `S02`, ...) and an opaque `event_id` (`evt_<16 hex chars>`). Zero personal names or `spk_` IDs are ever exposed on unencrypted event media disks; authoritative mappings are encrypted in Vault v2 Zone 1 (`alias_maps/<event_id>.alias.enc`). Eliminates dangerous order-of-appearance attribution fallbacks (`roster[idx]`); diarized speech turns without a confident biometric match remain anonymous (`[Unidentified]`).
 - **Voice Vault & Biometric Security:** Master keys protected via Windows DPAPI and Argon2id (RFC 9106) key derivation from user passphrases. Encrypts local speaker voice embeddings, reference audio, and identity mappings in isolated Vault v2 (`%LOCALAPPDATA%\SessionScribe\vault\v2\`). Daily unlock requires passphrase only (tied to Windows login); TOTP 2FA protects destructive actions (delete, modify, bulk purge, passphrase change, TOTP reset with 24h wait). Features two-zone envelope encryption, late-binding name resolution, strict egress guards, hash-chained audit logging with head mirror outside vault, 24-hour quarantine (quarantined profiles strictly excluded from matching and name resolution), and crypto-shredding (see [docs/security/threat_model.md](docs/security/threat_model.md) and [docs/security/vault_format.md](docs/security/vault_format.md)). Note: TOTP is an access-control layer (wrapped under master key), not an offline factor; crypto-shredding is final only if no earlier copy of the vault exists (backups, shadow copies, restore points); future FIDO2 hmac-secret option is planned. Runs cannot lock mid-flight and include progressive brute-force delays.
 - **Voice Profile Enrollment Engine & Quality Calibration (Phase V4):** Import voice reference samples from audio or video media with optional time ranges into memory via FFmpeg pipes (zero unencrypted audio touches disk). Features Pyannote neural diarization (`pyannote/speaker-diarization-3.1`), voice-activity detection (VAD), and overlapped-speech duration measurement alongside custom SNR ($\ge 12.0$ dB), loudness (RMS), and digital clipping analysis. Classified into 3-tier verdicts: `CLEAR_PASS` ($\ge 15.0$s speech, single speaker, $\le 0.3$s overlap), `BORDERLINE` (10–15s speech, 0.3–1.5s overlap, SNR 9–12 dB, requiring explicit "Accept Anyway" override logged to the Keyed-MAC audit trail), and `CLEAR_FAIL` (unconditional rejection). Includes standalone calibration CLI (`scripts/voice_quality_report.py`), cross-sample consistency tracking ($< 0.65$ cosine similarity flags inconsistency), and duplicate profile detection ($\ge 0.82$ cosine similarity against existing Zone 2 profiles). Enrolls 3 to 5 samples per person into Vault v2 (Zone 1 Identity + Zone 2 Biometric) with explicit consent records (`consent_noted=True`, `consent_date_utc`), model versioning (`model_version: "1.0.0"`), re-embedding path (`re_embed_all_profiles()`), and hardware-isolated VRAM execution (`_VRAM_EXECUTION_LOCK`). Access is strictly guarded in the UI by confirmed vault unlock state.
-- **Speaker Identification Engine & Optional Vault Decoupling (Phase V6):**
-  - **Decoupled Workflow & Optional Vault:** The entire application (Stage 2 media separation, Stage 3 transcription, Approval gate, and Collation) operates seamlessly whether Voice Vault is locked, unlocked, or never created. Vault setup prompts can be skipped with a remembered preference ("Skip for now" on chip / setup dialog). Transcriptions proceed with sequential speaker aliases (`S01`, `S02`) or generic labels (`Speaker 1`, `Speaker 2`). Decrypted names are late-bound only when viewing transcripts while unlocked and exporting combined files (`<Speaker>_combined.txt`).
+- **Speaker Identification Engine & Vault-Protected Transcription (Phase V6+):**
+  - **Passphrase Required Before Transcription / Offline Post-Review:** Starting any transcription run (Stage 3 Test Run, Full Run, Re-transcribe, or Cloud Test Transcription) requires an unlocked Voice Vault so speaker identities and alias links stay protected (locked vaults prompt for passphrase; uninitialized vaults show a short setup prompt with a **Set up Vault** button; cancelling aborts safely without error). Stage 2 preparation (ingest, separation, session detection, saving manifests) and Stage 3 viewing, Find/Replace, Approval, and Combining remain available while locked using event aliases (`S01`, `S02`). Active runs suppress inactivity auto-lock until completion.
+  - **Stage 2 / Stage 3 Path Resilience:** Moving media between `data\` and `data\Videos\` automatically synchronizes Stage 2 and Stage 3 paths so 1-clip and 2-clip events never fail with false missing-clip errors after separation.
   - **Hardware & Voice Data Isolation:** The ASR step receives zero speaker biometrics or identity information. Whisper and Pyannote strictly alternate GPU access under `_VRAM_EXECUTION_LOCK`, guaranteeing they never contend for GPU memory concurrently.
   - **Closed-Set Session Roster Matching:** Evaluates speech clusters strictly against the session roster (Host evaluated first in panels), accepting matches above provisional threshold ($\ge 0.65$) with margin ($\ge 0.08$) over second-best.
   - **Acoustic Centroid Linking:** Cross-clip cluster linking is voice-only based on acoustic centroid cosine similarity ($\ge 0.70$), never order or gap. Short turns ($< 2.5$s) receive low confidence; unmatched short turns in panel sessions become `[Audience]`.
@@ -26,7 +27,7 @@ Session Scribe is designed for conference organizers, videographers, and content
   - **Cloud Riva:** Ephemeral streaming transcription via NVIDIA Riva gRPC (Parakeet and Whisper), achieving 10× to 15× real-time decoding with automatic local failover.
 - **Live Timers & Engine Display (Stage 3):** Real-time ticking `hh:mm:ss` timers per running clip and pinned totals row. Displays dynamic status (`● Transcribing 42%`, `● Diarizing`, `● Identifying`), live engine handovers (`Parakeet → Whisper medium`), failover timers, and ETA estimates without layout jitter.
 - **Midpoint Checkpoint Resume:** Lightweight session state tracking (`session_state.json`) with 30-second window checkpoints and ffmpeg `-ss` fast input seeking. Network drops or cancellations resume from the last saved boundary without re-transcribing completed segments.
-- **In-App Viewer & Protected Find/Replace:** Dual Read/Edit modes, atomic disk writes, original backups, and interactive Find & Replace (Ctrl+F / Ctrl+H) with protected speaker headers, timestamps, and single-step undo.
+- **In-App Viewer & Protected Find/Replace:** Full Light and Dark mode styling (matching text canvas, selection, cursor, structural tags, and Find highlights with live theme switching), wrapped header info, native Windows Maximize/Restore support on the viewer and large dialogs (Models, Cloud Test Transcription, Domain Glossary, Rename Transcripts), dual Read/Edit modes, atomic disk writes, original backups, and interactive Find & Replace (Ctrl+F / Ctrl+H) with protected speaker headers, timestamps, and single-step undo.
 - **Multi-Level Zoom Support:** Zoom transcripts from 50% to 300% via toolbar controls, Ctrl+Wheel, or touchpad pinch gestures while preserving the active reading anchor.
 - **User Approval Gate & Chronological Collation:** Explicit multi-select user approvals ("Approve Selected", "Approve All Completed"). Once approved, outputs are collated chronologically into single documents per speaker under `scribe\combined\<Speaker>.txt`.
 - **Atomic Speaker Rename:** Rename speakers across manifests, clip states, and transcripts in one step without invalidating transcription caches or re-running audio decoding.
@@ -211,7 +212,7 @@ D:\Session_Scribe\.venv\Scripts\python.exe -m gui.app
 1. **Prepare Raw Media:**  
    Create an event folder under `D:\Events\<Event-Name>\data\` and copy your raw camera videos (`.mp4`, `.mov`) or audio recordings (`.wav`) into it.
 2. **Unlock Voice Vault:**  
-   If enrolling speakers or writing sensitive identity data, click the **🔒 Vault** chip in the header bar and unlock it with your passphrase.
+   Click the **🔒 Vault** chip in the header bar to unlock with your passphrase (required before launching Stage 3 transcription; Stage 2 setup and Stage 3 viewing, Approval, and Combine work while locked). If no vault exists yet, Stage 3 offers a **Set up Vault** prompt before starting a run.
 3. **Stage 2: Ingest & Session Assignment:**  
    - Select the event directory via the **Browse** button.
    - Click **Dry Run** to verify incoming clips, then click **Move Files** to sort media into `Videos/` and extract 16 kHz WAV audio into `Audio/`.
@@ -269,17 +270,17 @@ The Voice Vault isolates biometric speaker embeddings and personal identities be
    - Click **Initialize Vault**. The vault is initialized and immediately unlocked.
 
 2. **Unlock and Lock:**
-   - **To Unlock:** Click `🔒 Vault: Locked` (or select `Vault ▾` -> `Lock / Unlock Vault...`). Enter your master passphrase and click **Unlock Vault**. (Daily unlock requires passphrase only; TOTP is never asked for daily unlock). If the passphrase is $\ge 365$ days old, a non-blocking reminder dialog offers "Change now" or "Remind me in 7 days".
+   - **To Unlock:** Click `🔒 Vault: Locked` (or select `Vault ▾` -> `Lock / Unlock Vault...`). Enter your master passphrase and click **Unlock** (runs Argon2id key derivation asynchronously with a live `"Unlocking…"` indicator; daily unlock requires passphrase only—TOTP is never asked). If the passphrase is $\ge 365$ days old, a non-blocking reminder dialog offers "Change now" or "Remind me in 7 days".
    - **To Lock:** Click `🔓 Vault: Unlocked` (or select `Vault ▾` -> `Lock / Unlock Vault...`). Locks instantly. (Also auto-locks after 30 minutes of inactivity or upon Windows Win+L workstation lock).
 
 3. **Enrol a Voice Profile:**
    - Ensure the vault is unlocked.
    - Select `Vault ▾` -> `Enroll Voice Profile...`.
-   - Enter Full Name, Affiliation, and primary Role. Check `[x] Consent granted for voice matching`.
-   - Click **Add Audio/Video Sample...** and choose a video (`.mp4`, `.mov`) or audio (`.wav`) file. Session Scribe streams audio into RAM via FFmpeg without saving unencrypted audio to disk.
-   - Pyannote analyzes VAD, diarization, and overlap, displaying speech duration, SNR, loudness (RMS), and digital clipping.
-   - Review the verdict: `CLEAR_PASS` waits for your explicit **Accept Sample** click; `BORDERLINE` shows the exact numbers and allows **Accept Anyway** with explicit confirmation logged to the audit trail.
-   - Add 3 to 5 samples, review cross-sample consistency, and click **Enroll Profile**.
+   - Enter Full Name and check the consent confirmation box (`I confirm that explicit consent has been noted for this speaker to store voice biometrics locally.`).
+   - Browse to an audio/video file (`.mp4`, `.mov`, `.wav`, etc.) and optionally specify a Start/End range (`Optional: leave blank for entire media`).
+   - Click **Inspect Sample** (runs asynchronously off the UI thread via `queue.Queue` polling, with a live progress bar showing `Extracting audio` → `Checking quality` → `Detecting speakers` → `Creating voiceprint` → `Done`, plus a **Cancel** button that aborts safely mid-inspection).
+   - Review the plain-word acoustic summary (`Speech`, `SNR`, `Overlap`, `Secondary speaker`) and verdict reason: `CLEAR_PASS` enables **Stage Sample**; `BORDERLINE` explains why and enables **Override & Stage (Borderline)** (logged to the audit trail); `CLEAR_FAIL` rejects unconditionally.
+   - Stage 3 to 5 samples and click **Commit Voice Profile to Vault**.
 
 4. **Open Event Roster:**
    - In Stage 2, click the **Event Speaker Roster...** button in the session toolbar (or select `Vault ▾` -> `Event Speaker Roster...`).
@@ -364,6 +365,51 @@ D:\Events\<event_name>\
 | **Ctrl + Left / Right** | Word-by-word caret navigation | All text inputs & search bars |
 | **Ctrl + A** | Select entire text | All text inputs & search bars |
 
+### Test facility
+
+Session Scribe includes a local **Voice Identification Quality Test Bench** under `scripts/testbench/` to measure speaker matching, turn-length accuracy, overlapping speech, and threshold sweeps against your own unlocked Voice Vault—without altering production thresholds or committing real event data.
+
+1. **`setup_bench` — Create & Verify Bench Copy (`D:\Events\Dev_Bench\`)**:
+   - Copies selected solo and panel videos (`shutil.copy2`, never moves originals), verifies every copy with SHA-256 checksums, creates `solo/`, `panel/`, `truth/`, and `reports/`, and records `bench_index.json`.
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.setup_bench --solo "D:\Events\MyEvent\data\solo1.mp4" --panel "D:\Events\MyEvent\data\panel1.mp4"
+   ```
+2. **Hold-out Guard (`holdout.py`)**:
+   - Enrollment stores `sample_sources` (`source_file`, `source_name`, `time_range`) inside encrypted Vault v2 Zone 2. Any synthetic turn or ground-truth interval overlapping an enrollment range is automatically excluded (`--holdout-mode exclude`, default) or flagged (`--holdout-mode flag`).
+   - Check or backfill legacy profiles missing `sample_sources` metadata:
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.holdout --check
+   .venv\Scripts\python.exe -m scripts.testbench.holdout --backfill --spk-id spk_... --sample "D:\Events\MyEvent\data\solo1.mp4@10.0:35.0"
+   ```
+3. **`build_synthetic_panel` — Generate Synthetic Panel Video (`.mp4`) + Exact Truth**:
+   - Extracts only held-out time ranges from solo clips and writes a Stage-2-compatible `.mp4` video (16 kHz audio + plain black video track via hidden FFmpeg, or `.wav` if an explicit `.wav` `--out` path is given) containing varied turn lengths (`> 8 s`, `2.5–8 s`, and `< 2.5 s` interjections), deliberate overlapping speech, optional additive noise (`--snr-db`), and an optional un-enrolled speaker (`--unknown`), plus exact `.truth.json` files in `panel/` and `truth/`.
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.build_synthetic_panel --solo S01=D:\Events\Dev_Bench\solo\solo1.mp4 --solo S02=D:\Events\Dev_Bench\solo\solo2.mp4 --snr-db 18 --check-vault
+   ```
+4. **`make_label_sheet` — Blind Human Labelling Sheet (~40 Turns)**:
+   - Samples ~40 random turns from a panel transcript and exports an `.xlsx` (with a native Excel dropdown populated from the roster, no `openpyxl` required) and/or `.csv` (`--also-csv`) with `true_speaker` strictly blank so reviewers are never biased by Session Scribe's prediction. `--transcript` and `--event-id` are optional when a single candidate exists under `D:\Events\Dev_Bench\` (prints a clear candidate list if multiple exist).
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.make_label_sheet --resolve-names --also-csv
+   ```
+5. **`score_run` — Score Transcripts & Save Reports**:
+   - Compares a Session Scribe transcript against a `.truth.json` or filled `.xlsx`/`.csv` label sheet (`--transcript` and `--event-id` auto-detected when single candidate exists) and prints + saves Markdown & JSON reports under `D:\Events\Dev_Bench\reports\`. Reports both **lines** and **speaking time (s)** for summary metrics (`Video`, `Real speakers`, `Detected`, `Lines checked`, `Correct`, `Wrong`, `Unidentified`, `Audience`), per-speaker breakdown, turn-length buckets (`< 2.5 s`, `2.5–8 s`, `> 8 s`), overlapping turns, confusion matrix, hold-out exclusions/warnings, and optional unknown-speaker exclusion check (`--unknown-cluster-json` + `--unknown-excluded-spk`).
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.score_run --truth D:\Events\Dev_Bench\truth\panel1_label_sheet.xlsx --resolve-names
+   ```
+6. **`run_bench_report` — Score Every Panel in the Bench**:
+   - Discovers every panel transcript and matching truth file (`.xlsx`/`.csv` or `.truth.json`) under `D:\Events\Dev_Bench\`, scores all of them, and prints + saves one combined summary table (and totals row) under `D:\Events\Dev_Bench\reports\`.
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.run_bench_report --resolve-names
+   ```
+7. **`sweep_thresholds` — Fast Re-Identification Grid Sweep**:
+   - Sweeps `link` (`cross_clip_link_threshold`), `match` (`match_threshold`), and `margin` (`second_best_margin`) grids over saved `scribe\state\clusters\<clip>.json` files via `IdentificationEngine`—zero re-transcription required and zero changes to default production config (`--clusters` and `--event-id` auto-detected when unambiguous).
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.testbench.sweep_thresholds --truth D:\Events\Dev_Bench\truth\panel1_label_sheet.xlsx --save-report
+   ```
+
+> [!NOTE]
+> **Privacy & Hold-Out Rules:** Passphrases are never stored on disk (you unlock via the standard Vault Unlock dialog or `--no-gui` terminal prompt in memory). Decrypted speaker names appear **only** inside local `D:\Events\Dev_Bench\reports\` files when `--resolve-names` is passed; `/Dev_Bench/`, `/*_bench/`, `Dev_Bench/truth/`, `Dev_Bench/reports/`, `*_bench/truth/`, `*_bench/reports/`, `*.truth.json`, `label_sheet*.xlsx`, `label_sheet*.csv`, and `bench_index.json` are excluded in `.gitignore`.
+
 ---
 
 ## 7. Architecture & Codebase Map
@@ -406,6 +452,7 @@ D:\Session_Scribe\
 │   ├── test_theme_contrast.py          <- WCAG AA contrast verification tests
 │   └── test_qt_prototype.py            <- PySide6 feasibility and prototype tests
 ├── scripts/                            <- Maintenance, preflight, and utility scripts
+│   ├── testbench/                      <- Local Voice ID Quality Test Bench (`setup_bench`, `holdout`, `build_synthetic_panel`, `make_label_sheet`, `score_run`, `run_bench_report`, `sweep_thresholds`)
 │   ├── preflight_check.py              <- Environment and GPU sanity check
 │   └── secret_scan.py                  <- Automated zero-credential leak scanner
 ├── docs/                               <- Documentation and dummy assets
@@ -522,5 +569,5 @@ Session Scribe relies upon the following open-source software packages and found
 
 ## 13. Maintenance & Verification
 
-- **Last verified:** 2026-11-27 · Session Scribe v0.6.0 Architecture — System Architecture Diagram, Private GitHub Repository Release, & Secret Audit
+- **Last verified:** 2026-12-03 · Session Scribe v0.6.4 — Voice Identification Quality Test Bench (`scripts/testbench/`), Stage-2 `.mp4` synthetic panel output, `--transcript`/`--event-id` auto-detection, `run_bench_report` batch summary, Zone 2 hold-out guard, and threshold sweep CLI
 - **Maintenance Rule:** Per [AGENTS.md](AGENTS.md), this `README.md` must be updated whenever changes alter user-visible application behavior or configuration, and the "Last verified" date must be refreshed in the same piece of work.

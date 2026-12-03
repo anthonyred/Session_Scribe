@@ -28,7 +28,7 @@ import logging
 import math
 import os
 import threading
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import soundfile as sf
@@ -241,6 +241,7 @@ def evaluate_sample_quality(
     sample_rate: int = 16000,
     force_single_speaker_override: bool = False,
     override_borderline: bool = False,
+    progress_callback: Optional[Callable[[str, Optional[float]], None]] = None,
 ) -> QualityCheckResult:
     """
     Evaluates acoustic quality against all required criteria:
@@ -300,6 +301,8 @@ def evaluate_sample_quality(
             failure_reason="Audio sample contains 0 samples (empty audio).",
         )
 
+    if progress_callback:
+        progress_callback("Checking quality", 35.0)
     duration_sec = float(len(audio_data) / sample_rate)
 
     # 2. Custom Signal Analysis: Loudness (RMS), Clipping, and SNR
@@ -345,6 +348,8 @@ def evaluate_sample_quality(
         snr_db = 0.0
 
     # 3. Pyannote Neural Diarization & VAD Analysis
+    if progress_callback:
+        progress_callback("Detecting speakers", 55.0)
     speech_duration_sec, speaker_count, overlap_sec, breakdown = run_pyannote_analysis(
         audio_data, sample_rate=sample_rate
     )

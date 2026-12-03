@@ -51,6 +51,11 @@ from scribe_core import cloud_engine as _cloud_engine  # noqa: E402
 from scribe_core import session_tracker as _session_tracker  # noqa: E402
 from scribe_core import usage_csv as _usage_csv  # noqa: E402
 from scribe_core.clip_probe import ClipProbe  # noqa: E402
+from scribe_core.event_paths import resolve_clip_media_path  # noqa: E402
+from scribe_core.subprocess_utils import (  # noqa: E402
+    install_hidden_subprocess_defaults,
+    run_hidden,
+)
 from scribe_core.multi_speaker import (  # noqa: E402
     format_speakers_header,
     format_speaker_line,
@@ -122,7 +127,7 @@ def extract_audio(ffmpeg_bin: str, video_path: str, wav_path: str):
         "-ac", "1",
         wav_path
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    run_hidden(cmd, check=True, capture_output=True)
 
 
 def probe_media_duration(ffmpeg_bin: str, media_path: str) -> float:
@@ -137,7 +142,7 @@ def probe_media_duration(ffmpeg_bin: str, media_path: str) -> float:
         pass
     try:
         cmd = [ffmpeg_bin, "-i", media_path]
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="ignore")
+        res = run_hidden(cmd, capture_output=True, text=True, errors="ignore")
         m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
         if m:
             h, mn, s = m.groups()
@@ -173,7 +178,7 @@ def extract_audio_slice(
         "-ac", "1",
         output_wav,
     ])
-    subprocess.run(cmd, check=True, capture_output=True)
+    run_hidden(cmd, check=True, capture_output=True)
     return _cloud_engine.get_wav_duration_seconds(output_wav)
 
 
@@ -429,9 +434,10 @@ def main():
     low_confidence_items = []
     all_failovers = []
 
+    event_root = resolved.get("event_root", "")
     try:
         for idx, clip in enumerate(clips, 1):
-            clip_path   = clip["path"]
+            clip_path   = resolve_clip_media_path(clip, event_root) or clip["path"]
             clip_name   = clip["name"]
             speaker     = clip.get("speaker", "Speaker")
             start_time_iso = clip.get("start_time")
@@ -527,6 +533,16 @@ def main():
                     resume_time = 0.0
 
                 # Probe media duration
+                emit_json({
+                    "type": "progress",
+                    "index": idx,
+                    "total": len(clips),
+                    "clip": clip_name,
+                    "substage": "Probing audio",
+                    "chunk_index": 0,
+                    "chunk_total": 0,
+                    "percent": None,
+                })
                 audio_dur = probe_media_duration(ffmpeg_bin, clip_path)
                 tracker_rec = _session_tracker.get_video_state(clip_path, state_dir) or {}
                 if audio_dur <= 0.0 and tracker_rec.get("total_duration", 0.0) > 0.0:
@@ -534,6 +550,16 @@ def main():
 
                 # Fallback duration measurement if probe not available
                 if audio_dur <= 0.0:
+                    emit_json({
+                        "type": "progress",
+                        "index": idx,
+                        "total": len(clips),
+                        "clip": clip_name,
+                        "substage": "Extracting audio",
+                        "chunk_index": 0,
+                        "chunk_total": 0,
+                        "percent": None,
+                    })
                     extract_audio(ffmpeg_bin, clip_path, wav_path)
                     audio_dur = _cloud_engine.get_wav_duration_seconds(wav_path)
 
@@ -555,7 +581,9 @@ def main():
                     log(f"Clip '{clip_name}': mid-point checkpoint found. Resuming from {res_ts} ({resume_time:.2f}s) with {len(saved_segments)} saved segments.")
 
                 # Slicing in discrete windows (default 30s chunks)
+                import math
                 window_size = float(job.get("chunk_duration_sec", 30.0))
+                total_chunks = max(1, int(math.ceil(audio_dur / window_size))) if (audio_dur > 0.0 and window_size > 0.0) else 0
                 cur_pos = resume_time
                 all_segments = list(saved_segments)
                 used_engine = "local"
@@ -568,6 +596,19 @@ def main():
                     if w_dur < 0.1:
                         break
 
+                    chunk_index = min(total_chunks, int(cur_pos // window_size) + 1) if (total_chunks > 0 and window_size > 0.0) else 1
+                    chunk_start_pct = round(min(99.0, (cur_pos / audio_dur) * 100.0), 1) if audio_dur > 0.0 else None
+                    emit_json({
+                        "type": "progress",
+                        "index": idx,
+                        "total": len(clips),
+                        "clip": clip_name,
+                        "substage": "Extracting audio",
+                        "chunk_index": chunk_index,
+                        "chunk_total": total_chunks,
+                        "percent": chunk_start_pct,
+                    })
+
                     chunk_wav = os.path.join(work_dir, f"{stem}_chunk_{int(cur_pos)}.wav")
                     try:
                         # Extract audio slice with ffmpeg starting at -ss cur_pos
@@ -576,6 +617,17 @@ def main():
                         )
                         if slice_dur <= 0.01:
                             break
+
+                        emit_json({
+                            "type": "progress",
+                            "index": idx,
+                            "total": len(clips),
+                            "clip": clip_name,
+                            "substage": "Transcribing",
+                            "chunk_index": chunk_index,
+                            "chunk_total": total_chunks,
+                            "percent": chunk_start_pct,
+                        })
 
                         chunk_segs = []
                         chunk_provider = "local"
@@ -731,6 +783,17 @@ def main():
                         )
                         all_segments.extend(chunk_segs)
                         cur_pos = actual_new_ts
+                        chunk_done_pct = round(min(100.0, (cur_pos / audio_dur) * 100.0), 1) if audio_dur > 0.0 else None
+                        emit_json({
+                            "type": "progress",
+                            "index": idx,
+                            "total": len(clips),
+                            "clip": clip_name,
+                            "substage": "Transcribing",
+                            "chunk_index": chunk_index,
+                            "chunk_total": total_chunks,
+                            "percent": chunk_done_pct,
+                        })
 
                         if state_path and cur_pos < audio_dur:
                             _clip_state.save_checkpoint(state_path, stem, {
@@ -789,6 +852,16 @@ def main():
                     if hf_token:
                         diar_t0 = time.monotonic()
                         try:
+                            emit_json({
+                                "type": "progress",
+                                "index": idx,
+                                "total": len(clips),
+                                "clip": clip_name,
+                                "substage": "Detecting speakers",
+                                "chunk_index": total_chunks if "total_chunks" in locals() else 0,
+                                "chunk_total": total_chunks if "total_chunks" in locals() else 0,
+                                "percent": None,
+                            })
                             log(f"[DIARIZATION] Running local pyannote diarization on '{wav_path}'...")
                             from pyannote.audio import Pipeline
                             pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
@@ -833,6 +906,16 @@ def main():
                             ident_t0 = time.monotonic()
                             if state_dir:
                                 try:
+                                    emit_json({
+                                        "type": "progress",
+                                        "index": idx,
+                                        "total": len(clips),
+                                        "clip": clip_name,
+                                        "substage": "Creating voiceprints",
+                                        "chunk_index": total_chunks if "total_chunks" in locals() else 0,
+                                        "chunk_total": total_chunks if "total_chunks" in locals() else 0,
+                                        "percent": None,
+                                    })
                                     from scribe_core.identification_engine import extract_and_save_diarized_clusters
                                     saved_cluster_path = extract_and_save_diarized_clusters(
                                         wav_path=wav_path,
@@ -1105,4 +1188,5 @@ def main():
 
 
 if __name__ == "__main__":
+    install_hidden_subprocess_defaults()
     main()

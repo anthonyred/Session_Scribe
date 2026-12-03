@@ -20,6 +20,7 @@ import subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scribe_core import cloud_engine
+from scribe_core.subprocess_utils import run_hidden
 from scribe_core.transcribe_worker import resolve_ffmpeg
 
 def inspect_wav(wav_path: str):
@@ -61,7 +62,7 @@ def run_harness(profile: cloud_engine.ProviderProfile, sample_clip: str):
         "-ac", "1",
         out_wav,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = run_hidden(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(f"  ERROR: ffmpeg failed (exit {res.returncode}): {res.stderr[:200]}")
         return

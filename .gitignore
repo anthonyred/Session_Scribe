@@ -70,3 +70,15 @@ inspect_*.py
 /test_*.py
 temp_*.py
 tmp_*
+
+# Local Voice ID Test Bench outputs & generated ground-truth / sheets
+/Dev_Bench/
+/*_bench/
+Dev_Bench/truth/
+Dev_Bench/reports/
+*_bench/truth/
+*_bench/reports/
+*.truth.json
+label_sheet*.csv
+label_sheet*.xlsx
+bench_index.json

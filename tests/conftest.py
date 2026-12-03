@@ -1,4 +1,7 @@
+import gc
 import os
+import re
+import subprocess
 import sys
 
 # Ensure global test timeout watchdog is active
@@ -12,4 +15,35 @@ if sys.platform == "win32":
         os.environ["TCL_LIBRARY"] = tcl_dir
     if os.path.isdir(tk_dir):
         os.environ["TK_LIBRARY"] = tk_dir
+
+
+def pytest_runtest_teardown(item, nextitem):
+    """Collect dead Tk/Tcl cycles on the main thread before background threads run."""
+    if "tkinter" in sys.modules:
+        gc.collect()
+
+
+def pytest_collection_modifyitems(session, config, items):
+    """Mark multi-file pytest runs so Tk UI audit suites isolate cleanly in subprocesses."""
+    files = {os.path.normcase(os.path.abspath(str(getattr(it, "path", getattr(it, "fspath", ""))))) for it in items}
+    if len(files) > 1 and os.environ.get("_SS_IN_UI_SUBPROC") != "1":
+        os.environ["_SS_ISOLATE_DIALOG_SUITES"] = "1"
+    else:
+        os.environ.pop("_SS_ISOLATE_DIALOG_SUITES", None)
+
+
+def run_isolated_pytest_suite(test_file_path: str) -> tuple[int, dict[str, str], str]:
+    """Run a Tk UI test file once in a fresh subprocess and return (returncode, {test_name: outcome}, output)."""
+    env = os.environ.copy()
+    env["_SS_IN_UI_SUBPROC"] = "1"
+    env.pop("_SS_ISOLATE_DIALOG_SUITES", None)
+    cmd = [sys.executable, "-m", "pytest", test_file_path, "-vv", "--tb=short", "-p", "no:faulthandler"]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    outcomes: dict[str, str] = {}
+    for line in combined.splitlines():
+        m = re.search(r"::([A-Za-z0-9_]+)\s+(PASSED|FAILED|SKIPPED|ERROR)\b", line)
+        if m:
+            outcomes[m.group(1)] = m.group(2)
+    return proc.returncode, outcomes, combined
 

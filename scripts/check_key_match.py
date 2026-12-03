@@ -4,6 +4,7 @@ import subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scribe_core import cloud_engine
+from scribe_core.subprocess_utils import run_hidden
 
 def main():
     gui_key = cloud_engine.get_nvidia_api_key()
@@ -17,7 +18,7 @@ def main():
         "k = os.environ.get('NVIDIA_API_KEY') or cloud_engine.get_nvidia_api_key()\n"
         "print(f'{k[:2]}...{k[-2:]}' if len(k) >= 4 else '<EMPTY>')\n"
     )
-    res = subprocess.run(
+    res = run_hidden(
         [sys.executable, "-c", code],
         capture_output=True,
         text=True

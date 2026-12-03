@@ -26,6 +26,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from scribe_core.subprocess_utils import run_hidden
+
 ALLOWED_ROLES = ["Speaker", "Host", "Panelist", "Moderator", "Guest"]
 DEFAULT_MIN_ISLAND_DURATION_SEC: float = 0.7
 BIOMETRIC_PRIVACY_NOTICE = (
@@ -111,7 +113,7 @@ def extract_voice_sample(
         "1",
         output_wav_path,
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = run_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg voice sample extraction failed: {res.stderr}")
     return output_wav_path

@@ -9,6 +9,8 @@ import subprocess
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
 
+from scribe_core.subprocess_utils import run_hidden
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 class ClipProbe:
@@ -56,7 +58,7 @@ class ClipProbe:
         ]
 
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -88,7 +90,7 @@ class ClipProbe:
         ]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = run_hidden(cmd, capture_output=True, text=True, timeout=30)
             raw = result.stdout.strip()
             metadata = {}
             if raw:

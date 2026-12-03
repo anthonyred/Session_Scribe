@@ -30,6 +30,8 @@ from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, asdict
 from typing import List, Dict, Any, Optional, Tuple, Callable
 
+from scribe_core.subprocess_utils import run_hidden
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -585,7 +587,7 @@ def extract_audio_chunk(
         "-ac", "1",
         output_wav,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    run_hidden(cmd, check=True, capture_output=True)
     return duration
 
 
@@ -611,7 +613,7 @@ def cut_audio_for_resume(
         "-ac", "1",
         output_wav,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    run_hidden(cmd, check=True, capture_output=True)
     return cut_start
 
 
@@ -933,11 +935,16 @@ def run_test_transcription(
     profile: ProviderProfile,
     api_key: Optional[str] = None,
     riva_client_module: Any = None,
+    vault: Optional[Any] = None,
 ) -> PreflightTestResult:
     """
     Run bundled 5-second sample through the real cloud path stage-by-stage with timings.
     Never uploads event audio.
     """
+    from scribe_core.voice_vault import require_unlocked_vault
+    if vault is not None:
+        require_unlocked_vault(vault, action="cloud test transcription")
+
     stages: List[PreflightStageResult] = []
     t_start = time.time()
 

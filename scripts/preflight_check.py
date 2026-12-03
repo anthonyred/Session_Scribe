@@ -10,9 +10,12 @@ Verifies:
 - Runtime discovery of Tesseract-OCR and available language models
 """
 
+import os
 import sys
 import shutil
-import subprocess
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scribe_core.subprocess_utils import run_hidden
 
 def run_preflight():
     print("=" * 60)
@@ -70,7 +73,7 @@ def run_preflight():
     assert ffprobe_bin is not None, "ffprobe was not found on PATH"
 
     if tesseract_bin:
-        res = subprocess.run([tesseract_bin, "--list-langs"], capture_output=True, text=True)
+        res = run_hidden([tesseract_bin, "--list-langs"], capture_output=True, text=True)
         langs = [line.strip() for line in res.stdout.strip().splitlines() if line.strip() and not line.startswith("List of")]
         print(f"Tesseract installed languages: {langs}")
         if "hin" not in langs:

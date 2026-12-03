@@ -14,6 +14,8 @@ from datetime import datetime
 from typing import List, Dict, Callable, Optional, Any
 
 from .session_grouper import SessionInfo, ClipInfo
+from .subprocess_utils import popen_hidden
+from .voice_vault import require_unlocked_vault
 
 
 def _glossary_hash(text: str) -> str:
@@ -24,8 +26,9 @@ def _glossary_hash(text: str) -> str:
 class TranscriptionManager:
     """Orchestrates worker subprocess execution and test gate status."""
 
-    def __init__(self, python_executable: Optional[str] = None):
+    def __init__(self, python_executable: Optional[str] = None, vault: Optional[Any] = None):
         self.python_bin = python_executable or sys.executable
+        self.vault = vault
         self.current_process: Optional[subprocess.Popen] = None
         self._is_cancelled = False
 
@@ -82,8 +85,12 @@ class TranscriptionManager:
         checkpoint_every_clip: bool = False,
         timeout_base: float = 15.0,
         timeout_factor: float = 2.0,
+        vault: Optional[Any] = None,
     ) -> str:
         """Writes job configuration JSON file to work_dir."""
+        active_vault = vault if vault is not None else self.vault
+        if active_vault is not None:
+            require_unlocked_vault(active_vault, action="starting transcription")
         os.makedirs(work_dir, exist_ok=True)
         config_path = os.path.join(work_dir, f"job_config_{int(time.time() * 1000)}.json")
         ghash = _glossary_hash(initial_prompt or "")
@@ -123,11 +130,15 @@ class TranscriptionManager:
         job_config_path: str,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         env: Optional[Dict[str, str]] = None,
+        vault: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Executes worker subprocess synchronously, streaming stdout progress events.
         Can be called inside a background thread.
         """
+        active_vault = vault if vault is not None else self.vault
+        if active_vault is not None:
+            require_unlocked_vault(active_vault, action="starting transcription")
         self._is_cancelled = False
         worker_script = os.path.join(os.path.dirname(__file__), "transcribe_worker.py")
 
@@ -149,7 +160,7 @@ class TranscriptionManager:
         if env:
             child_env.update(env)
 
-        self.current_process = subprocess.Popen(
+        self.current_process = popen_hidden(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

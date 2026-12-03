@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -38,6 +40,135 @@ from gui import theme
 from gui.ui_settings import is_vault_setup_skipped, set_vault_setup_skipped
 
 
+def _format_strength_display(info: Dict[str, Any]) -> Tuple[str, str]:
+    """Return (label_text, foreground_color) from evaluate_passphrase_strength result."""
+    score = info.get("score", 0)
+    label = info.get("label", "Weak")
+    words = info.get("word_count", 0)
+
+    if score < 35:
+        color = "#C0392B"
+    elif score < 60:
+        color = "#D35400"
+    elif score < 85:
+        color = "#27AE60"
+    else:
+        color = "#16A085"
+
+    txt = f"Strength: {label} ({words} words)"
+    if info.get("feedback"):
+        txt += f" — {info['feedback'][0]}"
+    return txt, color
+
+
+class _AsyncStrengthEvaluator:
+    """
+    Debounces keystrokes and runs evaluate_passphrase_strength (zxcvbn) on a
+    background thread, polling results cleanly via queue.Queue + after().
+    Zero zxcvbn work touches the Tk UI thread.
+    """
+
+    def __init__(
+        self,
+        widget: tk.Misc,
+        on_result: Callable[[str, Dict[str, Any]], None],
+        debounce_ms: int = 140,
+    ):
+        self._widget = widget
+        self._on_result = on_result
+        self._debounce_ms = debounce_ms
+        self._after_id: Optional[str] = None
+        self._poll_id: Optional[str] = None
+        self._seq = 0
+        self._queue: queue.Queue = queue.Queue()
+        self.last_pwd: Optional[str] = None
+        self.last_info: Optional[Dict[str, Any]] = None
+
+    def schedule(self, pwd: str) -> None:
+        self._cancel_debounce()
+        self._seq += 1
+        seq = self._seq
+        try:
+            self._after_id = self._widget.after(self._debounce_ms, lambda p=pwd, s=seq: self._start_worker(p, s))
+        except Exception:
+            pass
+
+    def _start_worker(self, pwd: str, seq: int) -> None:
+        self._after_id = None
+        if seq != self._seq:
+            return
+        q = self._queue
+
+        def _worker():
+            try:
+                info = evaluate_passphrase_strength(pwd)
+                q.put((seq, pwd, info))
+            except Exception:
+                q.put((seq, pwd, None))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        if self._poll_id is None:
+            try:
+                self._poll_id = self._widget.after(30, self._poll)
+            except Exception:
+                pass
+
+    def _poll(self) -> None:
+        self._poll_id = None
+        try:
+            if not self._widget.winfo_exists():
+                return
+        except Exception:
+            return
+
+        latest = None
+        while True:
+            try:
+                item = self._queue.get_nowait()
+                latest = item
+            except queue.Empty:
+                break
+
+        if latest is not None:
+            seq, pwd, info = latest
+            if seq == self._seq:
+                if info is not None:
+                    self.last_pwd = pwd
+                    self.last_info = info
+                    self._on_result(pwd, info)
+                return
+            try:
+                self._poll_id = self._widget.after(30, self._poll)
+            except Exception:
+                pass
+            return
+
+        if latest is None:
+            # Keep polling briefly while background thread finishes for latest seq
+            try:
+                self._poll_id = self._widget.after(30, self._poll)
+            except Exception:
+                pass
+
+    def _cancel_debounce(self) -> None:
+        if self._after_id is not None:
+            try:
+                self._widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def stop(self) -> None:
+        self._seq += 1
+        self._cancel_debounce()
+        if self._poll_id is not None:
+            try:
+                self._widget.after_cancel(self._poll_id)
+            except Exception:
+                pass
+            self._poll_id = None
+
+
 class VaultStatusChip(ttk.Frame):
     """
     Compact status chip placed in the header or toolbar.
@@ -53,13 +184,21 @@ class VaultStatusChip(ttk.Frame):
         self._btn.pack(side="left", padx=(0, 4))
         self._btn.bind("<Button-3>", self._on_chip_right_click)
 
+        self._ui_thread_id = threading.get_ident()
+        self._vault_dirty = False
+        self._vault_poll_id: Optional[str] = None
+
         # Register as listener for unified application-wide vault state
         self.vault.add_listener(self._on_vault_notified)
         self.bind("<Destroy>", self._on_destroy)
         self.refresh()
+        self._vault_poll_id = self.after(250, self._poll_vault_dirty)
 
     def _on_vault_notified(self) -> None:
         """Called automatically whenever the vault locks, unlocks, or state changes."""
+        if threading.get_ident() != getattr(self, "_ui_thread_id", None):
+            self._vault_dirty = True
+            return
         try:
             if self.winfo_exists():
                 self.refresh()
@@ -68,7 +207,33 @@ class VaultStatusChip(ttk.Frame):
         except Exception:
             pass
 
+    def _poll_vault_dirty(self) -> None:
+        self._vault_poll_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        if self._vault_dirty:
+            self._vault_dirty = False
+            try:
+                self.refresh()
+                if self.on_state_changed:
+                    self.on_state_changed()
+            except Exception:
+                pass
+        try:
+            self._vault_poll_id = self.after(250, self._poll_vault_dirty)
+        except Exception:
+            self._vault_poll_id = None
+
     def _on_destroy(self, _event=None) -> None:
+        if getattr(self, "_vault_poll_id", None):
+            try:
+                self.after_cancel(self._vault_poll_id)
+            except Exception:
+                pass
+            self._vault_poll_id = None
         try:
             self.vault.remove_listener(self._on_vault_notified)
         except Exception:
@@ -167,6 +332,10 @@ class UnlockVaultDialog(tk.Toplevel):
         super().__init__(parent)
         self.vault = vault
         self.success = False
+        self._unlock_running = False
+        self._aborted_event = threading.Event()
+        self._unlock_queue: queue.Queue = queue.Queue()
+        self._unlock_poll_id: Optional[str] = None
 
         self.title("Unlock Voice Vault")
         self.minsize(380, 260)
@@ -176,19 +345,36 @@ class UnlockVaultDialog(tk.Toplevel):
 
         self._build_ui()
         self.center_window()
-        self.bind("<Configure>", self._on_configure)
-        self.bind("<Escape>", lambda _e: self.destroy())
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: [
+                lbl.configure(wraplength=max(180, w - 40))
+                for lbl in (getattr(self, "_lbl_title", None), getattr(self, "status_lbl", None))
+                if lbl is not None and lbl.winfo_exists()
+            ],
+        )
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
 
-    def _on_configure(self, event) -> None:
-        if event.widget == self:
-            avail = max(180, event.width - 40)
-            if hasattr(self, "_lbl_title") and self._lbl_title.winfo_exists():
-                self._lbl_title.configure(wraplength=avail)
-            if hasattr(self, "status_lbl") and self.status_lbl.winfo_exists():
-                self.status_lbl.configure(wraplength=avail)
+    def destroy(self) -> None:
+        if self._unlock_running:
+            self._aborted_event.set()
+        self._unlock_running = False
+        poll_id = getattr(self, "_unlock_poll_id", None)
+        if poll_id is not None:
+            try:
+                self.after_cancel(poll_id)
+            except Exception:
+                pass
+            self._unlock_poll_id = None
+        super().destroy()
+
+    def _on_cancel(self) -> None:
+        if not self._unlock_running:
+            self.destroy()
 
     def center_window(self) -> None:
-        theme.center_dialog(self, self.master, width=460, height=330, min_width=380, min_height=260)
+        theme.center_dialog(self, self.master, width=460, height=340, min_width=380, min_height=280)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=16)
@@ -198,11 +384,12 @@ class UnlockVaultDialog(tk.Toplevel):
         btn_box = ttk.Frame(container)
         btn_box.pack(fill="x", side="bottom")
 
-        cancel_btn = ttk.Button(btn_box, text="Cancel", command=self.destroy)
-        cancel_btn.pack(side="right", padx=(8, 0))
+        self.cancel_btn = ttk.Button(btn_box, text="Cancel", command=self._on_cancel)
+        self.cancel_btn.pack(side="right", padx=(8, 0))
 
-        unlock_btn = ttk.Button(btn_box, text="Unlock", command=self._on_unlock, style="Accent.TButton")
-        unlock_btn.pack(side="right")
+        self.unlock_btn = ttk.Button(btn_box, text="Unlock", command=self._on_unlock, style="Accent.TButton")
+        self.unlock_btn.pack(side="right")
+        self.unlock_btn.bind("<Return>", lambda _e: self._on_unlock())
 
         self._lbl_title = ttk.Label(
             container,
@@ -218,30 +405,37 @@ class UnlockVaultDialog(tk.Toplevel):
         self.entry_pass.focus_set()
         self.entry_pass.bind("<Return>", lambda e: self._on_unlock())
 
-        # Status label (hidden until text is populated)
-        self.status_lbl = ttk.Label(container, text="", foreground="#C0392B", wraplength=400)
+        # Reserved status slot prevents layout jumps when showing "Unlocking…" or errors,
+        # while status_lbl itself stays unmapped when empty.
+        self.status_slot = ttk.Frame(container, height=32)
+        self.status_slot.pack_propagate(False)
+        self.status_slot.pack(fill="x", pady=(0, 6))
+        self.status_lbl = ttk.Label(self.status_slot, text="", foreground="#C0392B", wraplength=400)
 
         # "Forgot passphrase?" action link
         self.link_box = ttk.Frame(container)
         self.link_box.pack(fill="x", pady=(0, 8))
-        btn_forgot = ttk.Button(
+        self.btn_forgot = ttk.Button(
             self.link_box,
             text="Forgot passphrase?",
             command=self._on_forgot_passphrase,
         )
-        btn_forgot.pack(side="left")
+        self.btn_forgot.pack(side="left")
 
-    def _set_status(self, text: str, fg: str = "#C0392B") -> None:
+    def _set_status(self, text: str, fg: str = "#C0392B", foreground: Optional[str] = None) -> None:
+        eff_fg = foreground if foreground is not None else fg
         if not text:
             self.status_lbl.config(text="")
             if self.status_lbl.winfo_ismapped():
                 self.status_lbl.pack_forget()
             return
-        self.status_lbl.config(text=text, foreground=fg)
+        self.status_lbl.config(text=text, foreground=eff_fg)
         if not self.status_lbl.winfo_ismapped():
-            self.status_lbl.pack(fill="x", pady=(0, 6), before=self.link_box)
+            self.status_lbl.pack(fill="x", anchor="w")
 
     def _on_forgot_passphrase(self) -> None:
+        if self._unlock_running:
+            return
         def _after_erased():
             self.destroy()
             dlg = InitializeVaultDialog(self.master, self.vault)
@@ -249,16 +443,62 @@ class UnlockVaultDialog(tk.Toplevel):
 
         ForgotPassphraseDialog(self, self.vault, on_erased=_after_erased)
 
+    def _set_unlock_busy(self, busy: bool) -> None:
+        self._unlock_running = busy
+        state = tk.DISABLED if busy else tk.NORMAL
+        try:
+            self.entry_pass.configure(state=state)
+            self.unlock_btn.configure(state=state, text="Unlocking…" if busy else "Unlock")
+            self.btn_forgot.configure(state=state)
+            self.cancel_btn.configure(state=state)
+        except Exception:
+            pass
+
     def _on_unlock(self) -> None:
+        if self._unlock_running:
+            return
         pwd = self.pass_var.get().strip()
         if not pwd:
             self._set_status("Please enter a passphrase.", "#C0392B")
             return
 
-        self._set_status("Verifying...", "#555555")
-        self.update_idletasks()
+        self._set_unlock_busy(True)
+        self._set_status("Unlocking…", "#555555")
+        self._aborted_event = threading.Event()
+        self._unlock_queue = queue.Queue()
+        q_ref = self._unlock_queue
+        vault_ref = self.vault
+        abort_ev = self._aborted_event
 
-        ok, msg = self.vault.unlock(pwd)
+        def _worker():
+            try:
+                ok, msg = vault_ref.unlock(pwd)
+                if abort_ev.is_set():
+                    if ok:
+                        try:
+                            vault_ref.lock()
+                        except Exception:
+                            pass
+                    return
+                q_ref.put(("done", ok, msg))
+            except Exception as exc:
+                q_ref.put(("done", False, f"Unlock error: {exc}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._unlock_poll_id = self.after(35, self._poll_unlock_result)
+
+    def _poll_unlock_result(self) -> None:
+        self._unlock_poll_id = None
+        if not self.winfo_exists():
+            return
+        try:
+            _, ok, msg = self._unlock_queue.get_nowait()
+        except queue.Empty:
+            if self._unlock_running:
+                self._unlock_poll_id = self.after(35, self._poll_unlock_result)
+            return
+
+        self._set_unlock_busy(False)
         if ok:
             self.success = True
             age_warning = self.vault.check_passphrase_age_warning()
@@ -326,15 +566,26 @@ class ForgotPassphraseDialog(tk.Toplevel):
         body = ttk.Frame(canvas)
         body_id = canvas.create_window((0, 0), window=body, anchor="nw")
 
+        last_forgot_sr = [None]
+
         def _on_body_cfg(_e):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+            sr = canvas.bbox("all")
+            if sr and sr != last_forgot_sr[0]:
+                last_forgot_sr[0] = sr
+                canvas.configure(scrollregion=sr)
 
         body.bind("<Configure>", _on_body_cfg)
 
+        last_forgot_w = [-1]
+
         def _on_canvas_cfg(e):
-            canvas.itemconfig(body_id, width=e.width)
+            w = int(getattr(e, "width", 0) or 0)
+            if w <= 1 or abs(w - last_forgot_w[0]) <= 3:
+                return
+            last_forgot_w[0] = w
+            canvas.itemconfig(body_id, width=w)
             if hasattr(self, "lbl_info") and self.lbl_info.winfo_exists():
-                self.lbl_info.configure(wraplength=max(200, e.width - 10))
+                self.lbl_info.configure(wraplength=max(200, w - 10))
 
         canvas.bind("<Configure>", _on_canvas_cfg)
 
@@ -451,7 +702,7 @@ class PassphraseAgeWarningDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
 
     def center_window(self) -> None:
-        theme.center_dialog(self, self.master, width=500, height=270, min_width=420, min_height=210)
+        theme.center_dialog(self, self.master, width=540, height=280, min_width=440, min_height=220)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=16)
@@ -464,19 +715,31 @@ class PassphraseAgeWarningDialog(tk.Toplevel):
         ttk.Button(btn_box, text="Remind me in 7 days", command=self._on_snooze).pack(side="left", padx=8)
         ttk.Button(btn_box, text="Change now", command=self._on_change_now, style="Accent.TButton").pack(side="right")
 
-        ttk.Label(
+        lbl_title = ttk.Label(
             container,
             text="🛡️ Master Passphrase Age Reminder",
             font=("Segoe UI", 11, "bold"),
             foreground="#2C3E50",
-        ).pack(anchor="w", pady=(0, 8))
+            wraplength=480,
+        )
+        lbl_title.pack(anchor="w", fill="x", pady=(0, 8))
 
         msg = (
             f"Your master passphrase was configured {self.age_days} days ago.\n\n"
             "For security best practices, we recommend updating your passphrase periodically.\n"
             "You can change it now or snooze this reminder."
         )
-        ttk.Label(container, text=msg, wraplength=440).pack(anchor="w", pady=(0, 14))
+        lbl_msg = ttk.Label(container, text=msg, wraplength=480, justify="left")
+        lbl_msg.pack(anchor="w", fill="x", pady=(0, 14))
+
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: [
+                _lbl.configure(wraplength=max(240, w - 48))
+                for _lbl in (lbl_title, lbl_msg)
+                if _lbl.winfo_exists()
+            ],
+        )
 
     def _on_snooze(self) -> None:
         self.vault.snooze_passphrase_warning(7)
@@ -499,19 +762,45 @@ class ChangePassphraseDialog(tk.Toplevel):
         super().__init__(parent)
         self.vault = vault
         self.success = False
+        self._submit_running = False
+        self._aborted_event = threading.Event()
+        self._submit_queue: queue.Queue = queue.Queue()
+        self._submit_poll_id: Optional[str] = None
+        self._last_strength_ui: Tuple[str, str] = ("", "")
+        self._strength_eval = _AsyncStrengthEvaluator(self, self._apply_strength_result)
 
         self.title("Change Voice Vault Passphrase")
-        self.minsize(460, 440)
+        self.minsize(460, 460)
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
 
         self._build_ui()
         self.center_window()
-        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+    def destroy(self) -> None:
+        if self._submit_running:
+            self._aborted_event.set()
+        self._submit_running = False
+        if hasattr(self, "_strength_eval"):
+            self._strength_eval.stop()
+        poll_id = getattr(self, "_submit_poll_id", None)
+        if poll_id is not None:
+            try:
+                self.after_cancel(poll_id)
+            except Exception:
+                pass
+            self._submit_poll_id = None
+        super().destroy()
+
+    def _on_cancel(self) -> None:
+        if not self._submit_running:
+            self.destroy()
 
     def center_window(self) -> None:
-        theme.center_dialog(self, self.master, width=540, height=540, min_width=460, min_height=440)
+        theme.center_dialog(self, self.master, width=540, height=560, min_width=460, min_height=460)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=16)
@@ -520,13 +809,15 @@ class ChangePassphraseDialog(tk.Toplevel):
         btn_box = ttk.Frame(container)
         btn_box.pack(fill="x", side="bottom")
 
-        ttk.Button(btn_box, text="Cancel", command=self.destroy).pack(side="right", padx=(8, 0))
-        ttk.Button(
+        self.btn_cancel = ttk.Button(btn_box, text="Cancel", command=self._on_cancel)
+        self.btn_cancel.pack(side="right", padx=(8, 0))
+        self.btn_submit = ttk.Button(
             btn_box,
             text="Update Passphrase",
             command=self._on_submit,
             style="Accent.TButton",
-        ).pack(side="right")
+        )
+        self.btn_submit.pack(side="right")
 
         ttk.Label(
             container,
@@ -547,37 +838,42 @@ class ChangePassphraseDialog(tk.Toplevel):
         self.entry_old = ttk.Entry(container, textvariable=self.old_pass_var, show="•")
         self.entry_old.pack(fill="x", pady=(2, 8))
         self.entry_old.focus_set()
+        self.entry_old.bind("<Return>", lambda _e: self._on_submit())
 
         gen_box = ttk.Frame(container)
         gen_box.pack(fill="x", pady=(0, 6))
         ttk.Label(gen_box, text="New Passphrase:").pack(side="left")
-        ttk.Button(
+        self.btn_gen = ttk.Button(
             gen_box,
             text="🎲 6-Word Phrase",
             command=self._generate_new_passphrase,
-        ).pack(side="right")
+        )
+        self.btn_gen.pack(side="right")
 
         self.new_pass_var = tk.StringVar()
         self.new_pass_var.trace_add("write", self._on_new_pass_change)
         self.entry_new = ttk.Entry(container, textvariable=self.new_pass_var, show="•")
         self.entry_new.pack(fill="x", pady=(2, 4))
+        self.entry_new.bind("<Return>", lambda _e: self._on_submit())
 
-        self.strength_lbl = ttk.Label(container, text="Strength: Empty", font=("Segoe UI", 9))
-        self.strength_lbl.pack(anchor="w", pady=(0, 6))
+        self.strength_lbl = ttk.Label(container, text="Strength: Empty", font=("Segoe UI", 9), wraplength=480, justify="left")
+        self.strength_lbl.pack(anchor="w", fill="x", pady=(0, 6))
 
         ttk.Label(container, text="Confirm New Passphrase:").pack(anchor="w")
         self.confirm_pass_var = tk.StringVar()
         self.entry_confirm = ttk.Entry(container, textvariable=self.confirm_pass_var, show="•")
         self.entry_confirm.pack(fill="x", pady=(2, 8))
+        self.entry_confirm.bind("<Return>", lambda _e: self._on_submit())
 
         # Show/Hide Toggle
         self.show_pass_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        self.chk_show = ttk.Checkbutton(
             container,
             text="Show Passphrases",
             variable=self.show_pass_var,
             command=self._on_toggle_show,
-        ).pack(anchor="w", pady=(0, 8))
+        )
+        self.chk_show.pack(anchor="w", pady=(0, 8))
 
         self.has_totp = self.vault.totp_manager.is_enrolled()
         if self.has_totp:
@@ -585,21 +881,26 @@ class ChangePassphraseDialog(tk.Toplevel):
             self.totp_var = tk.StringVar()
             self.entry_totp = ttk.Entry(container, textvariable=self.totp_var, width=16)
             self.entry_totp.pack(anchor="w", pady=(2, 8))
+            self.entry_totp.bind("<Return>", lambda _e: self._on_submit())
         else:
             self.totp_var = tk.StringVar(value="")
 
-        self.status_lbl = ttk.Label(container, text="", foreground="#C0392B", wraplength=480)
+        self.status_slot = ttk.Frame(container, height=34)
+        self.status_slot.pack_propagate(False)
+        self.status_slot.pack(fill="x", pady=(0, 6))
+        self.status_lbl = ttk.Label(self.status_slot, text="", foreground="#C0392B", wraplength=480)
         # Not packed initially
 
-    def _set_status(self, text: str, fg: str = "#C0392B") -> None:
+    def _set_status(self, text: str, fg: str = "#C0392B", foreground: Optional[str] = None) -> None:
+        eff_fg = foreground if foreground is not None else fg
         if not text:
             self.status_lbl.config(text="")
             if self.status_lbl.winfo_ismapped():
                 self.status_lbl.pack_forget()
             return
-        self.status_lbl.config(text=text, foreground=fg)
+        self.status_lbl.config(text=text, foreground=eff_fg)
         if not self.status_lbl.winfo_ismapped():
-            self.status_lbl.pack(fill="x", pady=(0, 10))
+            self.status_lbl.pack(fill="x", anchor="w")
 
     def _generate_new_passphrase(self) -> None:
         phrase = generate_memorable_passphrase(6)
@@ -614,29 +915,46 @@ class ChangePassphraseDialog(tk.Toplevel):
         self.entry_new.configure(show=char)
         self.entry_confirm.configure(show=char)
 
+    def _apply_strength_result(self, _pwd: str, info: Dict[str, Any]) -> None:
+        if not self.winfo_exists():
+            return
+        txt, color = _format_strength_display(info)
+        if (txt, color) != self._last_strength_ui:
+            self._last_strength_ui = (txt, color)
+            self.strength_lbl.config(text=txt, foreground=color)
+
     def _on_new_pass_change(self, *args) -> None:
         pwd = self.new_pass_var.get()
-        info = evaluate_passphrase_strength(pwd)
-        score = info.get("score", 0)
-        label = info.get("label", "Weak")
-        words = info.get("word_count", 0)
+        if not pwd:
+            empty_ui = ("Strength: Empty", "#888888")
+            if empty_ui != self._last_strength_ui:
+                self._last_strength_ui = empty_ui
+                self.strength_lbl.config(text=empty_ui[0], foreground=empty_ui[1])
+            self._strength_eval._cancel_debounce()
+            return
+        self._strength_eval.schedule(pwd)
 
-        color = "#888888"
-        if score < 35:
-            color = "#C0392B"
-        elif score < 60:
-            color = "#D35400"
-        elif score < 85:
-            color = "#27AE60"
-        else:
-            color = "#16A085"
-
-        txt = f"Strength: {label} ({words} words)"
-        if info.get("feedback"):
-            txt += f" — {info['feedback'][0]}"
-        self.strength_lbl.config(text=txt, foreground=color)
+    def _set_submit_busy(self, busy: bool) -> None:
+        self._submit_running = busy
+        state = tk.DISABLED if busy else tk.NORMAL
+        try:
+            self.entry_old.configure(state=state)
+            self.entry_new.configure(state=state)
+            self.entry_confirm.configure(state=state)
+            if hasattr(self, "btn_gen"):
+                self.btn_gen.configure(state=state)
+            if hasattr(self, "chk_show"):
+                self.chk_show.configure(state=state)
+            if self.has_totp and hasattr(self, "entry_totp"):
+                self.entry_totp.configure(state=state)
+            self.btn_submit.configure(state=state, text="Updating…" if busy else "Update Passphrase")
+            self.btn_cancel.configure(state=state)
+        except Exception:
+            pass
 
     def _on_submit(self) -> None:
+        if self._submit_running:
+            return
         old_p = self.old_pass_var.get().strip()
         new_p = self.new_pass_var.get().strip()
         conf_p = self.confirm_pass_var.get().strip()
@@ -658,15 +976,42 @@ class ChangePassphraseDialog(tk.Toplevel):
             self._set_status("Please enter the 6-digit numeric TOTP code from your authenticator.")
             return
 
-        self._set_status("Deriving Argon2id key and re-wrapping master key...", foreground="#555555")
-        self.update_idletasks()
+        self._set_submit_busy(True)
+        self._set_status("Updating passphrase…", fg="#555555")
+        self._aborted_event = threading.Event()
+        self._submit_queue = queue.Queue()
+        q_ref = self._submit_queue
+        vault_ref = self.vault
+        abort_ev = self._aborted_event
 
-        ok, msg = self.vault.change_passphrase(
-            old_passphrase=old_p,
-            new_passphrase=new_p,
-            totp_code=totp_code,
-        )
+        def _worker():
+            try:
+                ok, msg = vault_ref.change_passphrase(
+                    old_passphrase=old_p,
+                    new_passphrase=new_p,
+                    totp_code=totp_code,
+                )
+                if abort_ev.is_set():
+                    return
+                q_ref.put(("done", ok, msg))
+            except Exception as exc:
+                q_ref.put(("done", False, f"Failed to update passphrase: {exc}"))
 
+        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_poll_id = self.after(35, self._poll_submit_result)
+
+    def _poll_submit_result(self) -> None:
+        self._submit_poll_id = None
+        if not self.winfo_exists():
+            return
+        try:
+            _, ok, msg = self._submit_queue.get_nowait()
+        except queue.Empty:
+            if self._submit_running:
+                self._submit_poll_id = self.after(35, self._poll_submit_result)
+            return
+
+        self._set_submit_busy(False)
         if ok:
             self.success = True
             messagebox.showinfo(
@@ -677,7 +1022,7 @@ class ChangePassphraseDialog(tk.Toplevel):
             )
             self.destroy()
         else:
-            self._set_status(msg, foreground="#C0392B")
+            self._set_status(msg, fg="#C0392B")
 
 
 class InitializeVaultDialog(tk.Toplevel):
@@ -690,6 +1035,14 @@ class InitializeVaultDialog(tk.Toplevel):
         super().__init__(parent)
         self.vault = vault
         self.success = False
+        self._init_running = False
+        self._aborted_event = threading.Event()
+        self._init_queue: queue.Queue = queue.Queue()
+        self._init_poll_id: Optional[str] = None
+        self._next_poll_id: Optional[str] = None
+        self._next_pending = False
+        self._last_strength_ui: Tuple[str, str] = ("", "")
+        self._strength_eval = _AsyncStrengthEvaluator(self, self._apply_strength_result)
 
         self.title("Set Up Voice Vault (Two-Factor Protection)")
         self.minsize(460, 480)
@@ -702,12 +1055,34 @@ class InitializeVaultDialog(tk.Toplevel):
 
         self._build_ui()
         self.center_window()
-        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
         # Default to generated 6-word passphrase immediately
         self._on_generate_passphrase(6)
 
+    def destroy(self) -> None:
+        if self._init_running:
+            self._aborted_event.set()
+        self._init_running = False
+        self._next_pending = False
+        if hasattr(self, "_strength_eval"):
+            self._strength_eval.stop()
+        for attr in ("_init_poll_id", "_next_poll_id"):
+            poll_id = getattr(self, attr, None)
+            if poll_id is not None:
+                try:
+                    self.after_cancel(poll_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        super().destroy()
+
+    def _on_cancel(self) -> None:
+        if not self._init_running and not self._next_pending:
+            self.destroy()
+
     def center_window(self) -> None:
-        theme.center_dialog(self, self.master, width=540, height=580, min_width=460, min_height=460)
+        theme.center_dialog(self, self.master, width=580, height=600, min_width=500, min_height=480)
 
     def _build_ui(self) -> None:
         self.container = ttk.Frame(self, padding=16)
@@ -719,19 +1094,22 @@ class InitializeVaultDialog(tk.Toplevel):
 
         btn_box1 = ttk.Frame(self.frame_step1)
         btn_box1.pack(fill="x", side="bottom")
-        ttk.Button(btn_box1, text="Skip for now", command=self._on_skip_for_now).pack(side="left")
-        ttk.Button(btn_box1, text="Cancel", command=self.destroy).pack(side="right", padx=(8, 0))
-        ttk.Button(
+        self.btn_skip1 = ttk.Button(btn_box1, text="Skip for now", command=self._on_skip_for_now)
+        self.btn_skip1.pack(side="left")
+        self.btn_cancel1 = ttk.Button(btn_box1, text="Cancel", command=self._on_cancel)
+        self.btn_cancel1.pack(side="right", padx=(8, 0))
+        self.btn_next1 = ttk.Button(
             btn_box1,
             text="Next: Setup 2FA (TOTP) ➔",
             command=self._on_next_to_step2,
             style="Accent.TButton",
-        ).pack(side="right")
+        )
+        self.btn_next1.pack(side="right")
 
         lbl_intro = ttk.Label(
             self.frame_step1,
             text="Step 1 of 2: Create Master Passphrase\nRequires 5-6 random words or a high-entropy string. There is no reset if lost.",
-            wraplength=460,
+            wraplength=520,
             font=("Segoe UI", 9, "bold"),
         )
         lbl_intro.pack(fill="x", pady=(0, 10))
@@ -739,16 +1117,18 @@ class InitializeVaultDialog(tk.Toplevel):
         # Generator buttons: offer 6 or 7 words
         gen_box = ttk.Frame(self.frame_step1)
         gen_box.pack(fill="x", pady=(0, 8))
-        ttk.Button(
+        self.btn_gen6 = ttk.Button(
             gen_box,
             text="🎲 6-Word Phrase",
             command=lambda: self._on_generate_passphrase(6),
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
+        )
+        self.btn_gen6.pack(side="left", padx=(0, 6))
+        self.btn_gen7 = ttk.Button(
             gen_box,
             text="🎲 7-Word Phrase (Extra Strong)",
             command=lambda: self._on_generate_passphrase(7),
-        ).pack(side="left")
+        )
+        self.btn_gen7.pack(side="left")
 
         ttk.Label(self.frame_step1, text="Master Passphrase:").pack(anchor="w")
         self.pass1_var = tk.StringVar()
@@ -767,15 +1147,32 @@ class InitializeVaultDialog(tk.Toplevel):
         chk_show.pack(anchor="w", pady=(0, 6))
 
         # Strength meter
-        self.strength_lbl = ttk.Label(self.frame_step1, text="Strength: Empty", font=("Segoe UI", 9))
-        self.strength_lbl.pack(anchor="w", pady=(0, 8))
+        self.strength_lbl = ttk.Label(self.frame_step1, text="Strength: Empty", font=("Segoe UI", 9), wraplength=520, justify="left")
+        self.strength_lbl.pack(anchor="w", fill="x", pady=(0, 8))
+
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: [
+                _lbl.configure(wraplength=max(260, w - 56))
+                for _lbl in (
+                    lbl_intro,
+                    self.strength_lbl,
+                    getattr(self, "error_lbl1", None),
+                    getattr(self, "error_lbl2", None),
+                )
+                if _lbl is not None and _lbl.winfo_exists()
+            ],
+        )
 
         ttk.Label(self.frame_step1, text="Confirm Passphrase:").pack(anchor="w")
         self.pass2_var = tk.StringVar()
         self.entry2 = ttk.Entry(self.frame_step1, textvariable=self.pass2_var, show="•")
         self.entry2.pack(fill="x", pady=(2, 8))
 
-        self.error_lbl1 = ttk.Label(self.frame_step1, text="", foreground="#C0392B", wraplength=460)
+        self.error1_slot = ttk.Frame(self.frame_step1, height=34)
+        self.error1_slot.pack_propagate(False)
+        self.error1_slot.pack(fill="x", pady=(0, 8))
+        self.error_lbl1 = ttk.Label(self.error1_slot, text="", foreground="#C0392B", wraplength=460)
         # Not packed initially
 
         # Step 2: TOTP Frame (Initially hidden)
@@ -783,9 +1180,14 @@ class InitializeVaultDialog(tk.Toplevel):
 
         btn_box2 = ttk.Frame(self.frame_step2)
         btn_box2.pack(fill="x", side="bottom")
-        ttk.Button(btn_box2, text="Cancel", command=self.destroy).pack(side="right", padx=(8, 0))
-        ttk.Button(btn_box2, text="Finalize & Create Vault", command=self._on_finalize, style="Accent.TButton").pack(side="right")
-        ttk.Button(btn_box2, text="⬅ Back", command=self._on_back_to_step1).pack(side="right", padx=(0, 8))
+        self.btn_cancel2 = ttk.Button(btn_box2, text="Cancel", command=self._on_cancel)
+        self.btn_cancel2.pack(side="right", padx=(8, 0))
+        self.btn_finalize = ttk.Button(
+            btn_box2, text="Finalize & Create Vault", command=self._on_finalize, style="Accent.TButton"
+        )
+        self.btn_finalize.pack(side="right")
+        self.btn_back2 = ttk.Button(btn_box2, text="⬅ Back", command=self._on_back_to_step1)
+        self.btn_back2.pack(side="right", padx=(0, 8))
 
         lbl_step2 = ttk.Label(
             self.frame_step2,
@@ -815,8 +1217,12 @@ class InitializeVaultDialog(tk.Toplevel):
         self.totp_code_var = tk.StringVar()
         self.entry_totp_code = ttk.Entry(self.frame_step2, textvariable=self.totp_code_var, width=16)
         self.entry_totp_code.pack(anchor="w", pady=(2, 8))
+        self.entry_totp_code.bind("<Return>", lambda _e: self._on_finalize())
 
-        self.error_lbl2 = ttk.Label(self.frame_step2, text="", foreground="#C0392B", wraplength=460)
+        self.error2_slot = ttk.Frame(self.frame_step2, height=34)
+        self.error2_slot.pack_propagate(False)
+        self.error2_slot.pack(fill="x", pady=(0, 8))
+        self.error_lbl2 = ttk.Label(self.error2_slot, text="", foreground="#C0392B", wraplength=460)
         # Not packed initially
 
     def _set_error1(self, text: str) -> None:
@@ -827,17 +1233,18 @@ class InitializeVaultDialog(tk.Toplevel):
             return
         self.error_lbl1.config(text=text)
         if not self.error_lbl1.winfo_ismapped():
-            self.error_lbl1.pack(fill="x", pady=(0, 10))
+            self.error_lbl1.pack(fill="x", anchor="w")
 
-    def _set_error2(self, text: str, fg: str = "#C0392B") -> None:
+    def _set_error2(self, text: str, fg: str = "#C0392B", foreground: Optional[str] = None) -> None:
+        eff_fg = foreground if foreground is not None else fg
         if not text:
             self.error_lbl2.config(text="")
             if self.error_lbl2.winfo_ismapped():
                 self.error_lbl2.pack_forget()
             return
-        self.error_lbl2.config(text=text, foreground=fg)
+        self.error_lbl2.config(text=text, foreground=eff_fg)
         if not self.error_lbl2.winfo_ismapped():
-            self.error_lbl2.pack(fill="x", pady=(0, 10))
+            self.error_lbl2.pack(fill="x", anchor="w")
 
     def _on_reveal_setup_key(self) -> None:
         self.sec_lbl.config(
@@ -858,42 +1265,92 @@ class InitializeVaultDialog(tk.Toplevel):
         self.entry1.configure(show=show_char)
         self.entry2.configure(show=show_char)
 
+    def _apply_strength_result(self, _pwd: str, info: Dict[str, Any]) -> None:
+        if not self.winfo_exists():
+            return
+        txt, color = _format_strength_display(info)
+        if (txt, color) != self._last_strength_ui:
+            self._last_strength_ui = (txt, color)
+            self.strength_lbl.config(text=txt, foreground=color)
+
     def _on_pass_change(self, *args) -> None:
         pwd = self.pass1_var.get()
-        info = evaluate_passphrase_strength(pwd)
-        score = info.get("score", 0)
-        label = info.get("label", "Weak")
-        words = info.get("word_count", 0)
+        if not pwd:
+            empty_ui = ("Strength: Empty", "#888888")
+            if empty_ui != self._last_strength_ui:
+                self._last_strength_ui = empty_ui
+                self.strength_lbl.config(text=empty_ui[0], foreground=empty_ui[1])
+            self._strength_eval._cancel_debounce()
+            return
+        self._strength_eval.schedule(pwd)
 
-        color = "#888888"
-        if score < 35:
-            color = "#C0392B"
-        elif score < 60:
-            color = "#D35400"
-        elif score < 85:
-            color = "#27AE60"
-        else:
-            color = "#16A085"
-
-        txt = f"Strength: {label} ({words} words)"
-        if info.get("feedback"):
-            txt += f" — {info['feedback'][0]}"
-        self.strength_lbl.config(text=txt, foreground=color)
+    def _set_step1_busy(self, busy: bool) -> None:
+        self._next_pending = busy
+        state = tk.DISABLED if busy else tk.NORMAL
+        try:
+            for w in (self.entry1, self.entry2, self.btn_gen6, self.btn_gen7, self.btn_skip1, self.btn_cancel1, self.btn_next1):
+                w.configure(state=state)
+        except Exception:
+            pass
 
     def _on_next_to_step2(self) -> None:
+        if self._next_pending or self._init_running:
+            return
         p1 = self.pass1_var.get().strip()
         p2 = self.pass2_var.get().strip()
-
-        info = evaluate_passphrase_strength(p1)
-        if not info["valid"]:
-            msg = "Passphrase does not meet requirements. " + " ".join(info.get("feedback", []))
-            self._set_error1(msg)
-            return
 
         if p1 != p2:
             self._set_error1("Passphrases do not match.")
             return
 
+        if self._strength_eval.last_pwd == p1 and self._strength_eval.last_info is not None:
+            info = self._strength_eval.last_info
+            if not info["valid"]:
+                msg = "Passphrase does not meet requirements. " + " ".join(info.get("feedback", []))
+                self._set_error1(msg)
+                return
+            self._proceed_to_step2()
+            return
+
+        self._set_step1_busy(True)
+        self._set_error1("Checking passphrase strength...")
+        q_ref = queue.Queue()
+
+        def _chk():
+            try:
+                q_ref.put((True, evaluate_passphrase_strength(p1)))
+            except Exception as exc:
+                q_ref.put((False, str(exc)))
+
+        threading.Thread(target=_chk, daemon=True).start()
+
+        def _poll_chk():
+            self._next_poll_id = None
+            if not self.winfo_exists():
+                return
+            try:
+                ok_chk, res = q_ref.get_nowait()
+            except queue.Empty:
+                if self._next_pending:
+                    self._next_poll_id = self.after(25, _poll_chk)
+                return
+            self._set_step1_busy(False)
+            if not ok_chk:
+                self._set_error1(f"Passphrase check failed: {res}")
+                return
+            info = res
+            self._strength_eval.last_pwd = p1
+            self._strength_eval.last_info = info
+            self._apply_strength_result(p1, info)
+            if not info["valid"]:
+                msg = "Passphrase does not meet requirements. " + " ".join(info.get("feedback", []))
+                self._set_error1(msg)
+                return
+            self._proceed_to_step2()
+
+        self._next_poll_id = self.after(25, _poll_chk)
+
+    def _proceed_to_step2(self) -> None:
         self._set_error1("")
 
         # Render QR code in-memory
@@ -919,11 +1376,28 @@ class InitializeVaultDialog(tk.Toplevel):
         self.destroy()
 
     def _on_back_to_step1(self) -> None:
+        if self._init_running:
+            return
         self.frame_step2.pack_forget()
         self.frame_step1.pack(fill="both", expand=True)
         self.entry1.focus_set()
 
+    def _set_finalize_busy(self, busy: bool) -> None:
+        self._init_running = busy
+        state = tk.DISABLED if busy else tk.NORMAL
+        try:
+            self.entry_totp_code.configure(state=state)
+            self.btn_finalize.configure(state=state, text="Creating Vault…" if busy else "Finalize & Create Vault")
+            self.btn_back2.configure(state=state)
+            self.btn_cancel2.configure(state=state)
+            if hasattr(self, "btn_reveal_key"):
+                self.btn_reveal_key.configure(state=state)
+        except Exception:
+            pass
+
     def _on_finalize(self) -> None:
+        if self._init_running:
+            return
         p1 = self.pass1_var.get().strip()
         code = self.totp_code_var.get().strip()
 
@@ -931,15 +1405,48 @@ class InitializeVaultDialog(tk.Toplevel):
             self._set_error2("Enter the 6-digit numeric verification code from your authenticator app.")
             return
 
-        self._set_error2("Deriving Argon2id keys and enrolling TOTP 2FA...", foreground="#555555")
-        self.update_idletasks()
+        self._set_finalize_busy(True)
+        self._set_error2("Creating vault…", fg="#555555")
+        self._aborted_event = threading.Event()
+        self._init_queue = queue.Queue()
+        q_ref = self._init_queue
+        vault_ref = self.vault
+        totp_sec = self._totp_secret
+        abort_ev = self._aborted_event
 
-        ok, msg = self.vault.initialize(
-            passphrase=p1,
-            totp_secret=self._totp_secret,
-            totp_code=code,
-        )
+        def _worker():
+            try:
+                ok, msg = vault_ref.initialize(
+                    passphrase=p1,
+                    totp_secret=totp_sec,
+                    totp_code=code,
+                )
+                if abort_ev.is_set():
+                    if ok:
+                        try:
+                            vault_ref.lock()
+                        except Exception:
+                            pass
+                    return
+                q_ref.put(("done", ok, msg))
+            except Exception as exc:
+                q_ref.put(("done", False, f"Failed to initialize vault: {exc}"))
 
+        threading.Thread(target=_worker, daemon=True).start()
+        self._init_poll_id = self.after(35, self._poll_finalize_result)
+
+    def _poll_finalize_result(self) -> None:
+        self._init_poll_id = None
+        if not self.winfo_exists():
+            return
+        try:
+            _, ok, msg = self._init_queue.get_nowait()
+        except queue.Empty:
+            if self._init_running:
+                self._init_poll_id = self.after(35, self._poll_finalize_result)
+            return
+
+        self._set_finalize_busy(False)
         if ok:
             self.success = True
             set_vault_setup_skipped(False)
@@ -951,7 +1458,7 @@ class InitializeVaultDialog(tk.Toplevel):
             )
             self.destroy()
         else:
-            self._set_error2(msg, foreground="#C0392B")
+            self._set_error2(msg, fg="#C0392B")
 
 
 class DestructiveConfirmationDialog(tk.Toplevel):
@@ -1021,11 +1528,19 @@ class DestructiveConfirmationDialog(tk.Toplevel):
         ttk.Label(info_box, text=f"Speaker Name: {self.name}", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         ttk.Label(info_box, text=f"Anonymous ID: {self.spk_id}").pack(anchor="w")
         ttk.Label(info_box, text=f"Audio Samples to be purged: {self.sample_count} clips").pack(anchor="w")
-        ttk.Label(
+        lbl_notice = ttk.Label(
             info_box,
             text="Notice: Profile will be quarantined for 24 hours before permanent crypto-shredding.",
             foreground="#555555",
-        ).pack(anchor="w", pady=(4, 0))
+            wraplength=440,
+            justify="left",
+        )
+        lbl_notice.pack(anchor="w", fill="x", pady=(4, 0))
+
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: lbl_notice.configure(wraplength=max(240, w - 72)) if lbl_notice.winfo_exists() else None,
+        )
 
         ttk.Label(container, text="Master Passphrase:").pack(anchor="w")
         self.pass_var = tk.StringVar()
@@ -1111,7 +1626,7 @@ class QuarantineManagerDialog(tk.Toplevel):
         self._refresh_list()
 
     def center_window(self) -> None:
-        theme.center_dialog(self, self.master, width=660, height=440, min_width=540, min_height=320)
+        theme.center_dialog(self, self.master, width=680, height=450, min_width=560, min_height=340)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=16)
@@ -1318,6 +1833,80 @@ class BulkDeleteDialog(tk.Toplevel):
             self._set_status(msg)
 
 
+class VaultRequiredForTranscriptionDialog(tk.Toplevel):
+    """Short prompt shown when starting transcription before a Voice Vault exists."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        action: str = "transcription",
+        on_setup_requested: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(parent)
+        self.title("Voice Vault Setup Required")
+        self.setup_clicked = False
+        self._on_setup_requested = on_setup_requested
+
+        theme.style_toplevel(self)
+        self.transient(parent.winfo_toplevel() if hasattr(parent, "winfo_toplevel") else parent)
+        self.grab_set()
+        self.resizable(True, True)
+
+        container = ttk.Frame(self, padding=16)
+        container.pack(fill="both", expand=True)
+
+        btn_row = ttk.Frame(container)
+        btn_row.pack(fill="x", side="bottom", pady=(12, 0))
+        ttk.Button(btn_row, text="Cancel", command=self.destroy).pack(side="right", padx=(8, 0))
+        self.btn_setup = ttk.Button(
+            btn_row,
+            text="Set up Vault",
+            style="Primary.TButton",
+            command=self._on_setup,
+        )
+        self.btn_setup.pack(side="right")
+
+        lbl_hdr = ttk.Label(
+            container,
+            text="Voice Vault Required Before Transcription",
+            font="SS_Section",
+            wraplength=440,
+            justify="left",
+        )
+        lbl_hdr.pack(anchor="w", fill="x", pady=(0, 8))
+
+        self.lbl_msg = ttk.Label(
+            container,
+            text=(
+                f"A Voice Vault passphrase is required before running {action} "
+                "so speaker identities and alias links stay protected.\n\n"
+                "Click 'Set up Vault' to create your Voice Vault now."
+            ),
+            wraplength=440,
+            justify="left",
+        )
+        self.lbl_msg.pack(anchor="w", fill="x")
+
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: [
+                _lbl.configure(wraplength=max(240, w - 48))
+                for _lbl in (lbl_hdr, self.lbl_msg)
+                if _lbl.winfo_exists()
+            ],
+        )
+        theme.center_dialog(self, parent, width=500, height=240, min_width=400, min_height=200)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Return>", lambda _e: self._on_setup())
+        self.focus_set()
+
+    def _on_setup(self) -> None:
+        self.setup_clicked = True
+        self.destroy()
+        if self._on_setup_requested:
+            self._on_setup_requested()
+
+
 def ensure_vault_unlocked_preflight(parent, vault: VoiceVault) -> bool:
     """
     Preflight gate called before any run needing speaker names or voice matching.
@@ -1335,3 +1924,76 @@ def ensure_vault_unlocked_preflight(parent, vault: VoiceVault) -> bool:
     dlg = UnlockVaultDialog(parent, vault)
     parent.wait_window(dlg)
     return vault.is_unlocked()
+
+
+def ensure_vault_unlocked_for_transcription(
+    parent: Optional[tk.Misc],
+    vault: VoiceVault,
+    action: str = "transcription",
+    notify: Optional[Callable[[str, str], None]] = None,
+    unlock_dialog_factory: Optional[Callable[[Optional[tk.Misc], VoiceVault], bool]] = None,
+    setup_prompt_factory: Optional[Callable[[Optional[tk.Misc], VoiceVault, str], bool]] = None,
+) -> Tuple[bool, str]:
+    """
+    Mandatory passphrase gate before any transcription execution.
+
+    - Unlocked: returns (True, "").
+    - Locked: prompts passphrase unlock; returns (True, "") only if unlocked.
+    - Uninitialized: shows a short message with a 'Set up Vault' button that opens
+      InitializeVaultDialog; returns (True, "") only if setup completed & unlocked.
+    - Cancelled / not unlocked: returns (False, cancel_message) and optionally calls
+      *notify* with a non-error notice so callers abort without launching a worker.
+    """
+    if vault is None:
+        return True, ""
+    if vault.is_unlocked():
+        return True, ""
+
+    top = parent.winfo_toplevel() if (parent is not None and hasattr(parent, "winfo_toplevel")) else parent
+
+    if not vault.is_initialized():
+        if setup_prompt_factory is not None:
+            ok = bool(setup_prompt_factory(top, vault, action))
+        else:
+            def _open_setup() -> None:
+                init_dlg = InitializeVaultDialog(top, vault)
+                if top is not None:
+                    top.wait_window(init_dlg)
+
+            prompt = VaultRequiredForTranscriptionDialog(
+                top,
+                action=action,
+                on_setup_requested=_open_setup,
+            )
+            if top is not None:
+                top.wait_window(prompt)
+            ok = vault.is_unlocked()
+
+        if vault.is_unlocked() and ok is not False:
+            return True, ""
+
+        cancel_msg = (
+            f"Transcription not started: Voice Vault setup was cancelled ({action})."
+        )
+        if notify:
+            notify("Transcription Not Started", cancel_msg)
+        return False, cancel_msg
+
+    # Initialized but locked
+    if unlock_dialog_factory is not None:
+        unlocked = bool(unlock_dialog_factory(top, vault)) and vault.is_unlocked()
+    else:
+        dlg = UnlockVaultDialog(top, vault)
+        if top is not None:
+            top.wait_window(dlg)
+        unlocked = vault.is_unlocked()
+
+    if unlocked:
+        return True, ""
+
+    cancel_msg = (
+        f"Transcription not started: Voice Vault unlock was cancelled ({action})."
+    )
+    if notify:
+        notify("Transcription Not Started", cancel_msg)
+    return False, cancel_msg

@@ -86,8 +86,9 @@ class ReidentifyDialog(tk.Toplevel):
             text="Unidentified Speaker Review",
             font="SS_Title",
             foreground=theme.COLOR_TEXT_PRIMARY,
+            wraplength=680,
         )
-        header_lbl.pack(anchor=tk.W, pady=(0, 4))
+        header_lbl.pack(anchor=tk.W, fill=tk.X, pady=(0, 4))
 
         desc_lbl = ttk.Label(
             container,
@@ -99,14 +100,15 @@ class ReidentifyDialog(tk.Toplevel):
             foreground=theme.COLOR_TEXT_SECONDARY,
             wraplength=680,
         )
-        desc_lbl.pack(anchor=tk.W, pady=(0, 10))
+        desc_lbl.pack(anchor=tk.W, fill=tk.X, pady=(0, 10))
 
+        notice_lbl = None
         if not self.has_acoustic_data:
             notice_bg = "#fff4ce" if theme.CURRENT_THEME == "light" else "#3b2e1e"
             notice_fg = "#795548" if theme.CURRENT_THEME == "light" else "#ffd599"
             notice_frame = tk.Frame(container, bg=notice_bg, padx=10, pady=8)
             notice_frame.pack(fill=tk.X, pady=(0, 10))
-            tk.Label(
+            notice_lbl = tk.Label(
                 notice_frame,
                 text="Notice: Automatic matching is not available for older events without saved voice cluster data. You can manually assign speaker aliases below.",
                 font="SS_Caption",
@@ -114,7 +116,17 @@ class ReidentifyDialog(tk.Toplevel):
                 bg=notice_bg,
                 wraplength=660,
                 justify=tk.LEFT,
-            ).pack(anchor=tk.W)
+            )
+            notice_lbl.pack(anchor=tk.W, fill=tk.X)
+
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: [
+                _lbl.configure(wraplength=max(260, w - 56))
+                for _lbl in (header_lbl, desc_lbl, notice_lbl)
+                if _lbl is not None and _lbl.winfo_exists()
+            ],
+        )
 
         # Clusters frame
         list_card = ttk.Frame(container, style="Card.TFrame", padding=12)
@@ -134,10 +146,15 @@ class ReidentifyDialog(tk.Toplevel):
             scrollbar = ttk.Scrollbar(list_card, orient=tk.VERTICAL, command=canvas.yview)
             inner_frame = ttk.Frame(canvas, style="Card.TFrame")
 
-            inner_frame.bind(
-                "<Configure>",
-                lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-            )
+            last_sr = [None]
+
+            def _on_reid_inner_cfg(_e):
+                sr = canvas.bbox("all")
+                if sr and sr != last_sr[0]:
+                    last_sr[0] = sr
+                    canvas.configure(scrollregion=sr)
+
+            inner_frame.bind("<Configure>", _on_reid_inner_cfg)
             canvas.create_window((0, 0), window=inner_frame, anchor="nw")
             canvas.configure(xscrollcommand=scrollbar.set)
 

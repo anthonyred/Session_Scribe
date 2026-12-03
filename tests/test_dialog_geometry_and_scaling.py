@@ -35,6 +35,7 @@ from gui.vault_dialog import (
     DestructiveConfirmationDialog,
     QuarantineManagerDialog,
     BulkDeleteDialog,
+    VaultRequiredForTranscriptionDialog,
 )
 from gui.enrollment_dialog import VoiceProfileEnrollmentDialog
 from gui.event_roster_dialog import EventRosterDialog
@@ -71,8 +72,15 @@ def get_all_buttons(container: tk.Misc) -> list[tk.Widget]:
 
 
 class TestDialogGeometryAndScaling(unittest.TestCase):
+    _subproc_run = None
+
     @classmethod
     def setUpClass(cls):
+        if os.environ.get("_SS_ISOLATE_DIALOG_SUITES") == "1" and os.environ.get("_SS_IN_UI_SUBPROC") != "1":
+            from tests.conftest import run_isolated_pytest_suite
+            cls._subproc_run = run_isolated_pytest_suite(os.path.abspath(__file__))
+            cls.root = None
+            return
         try:
             cls.root = tk.Tk()
             cls.root.withdraw()
@@ -82,13 +90,28 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls._subproc_run is not None:
+            cls._subproc_run = None
+            return
         if cls.root is not None:
             try:
                 cls.root.destroy()
             except Exception:
                 pass
 
+    def _maybe_assert_subproc(self, test_name: str) -> bool:
+        res = getattr(self.__class__, "_subproc_run", None)
+        if res is None:
+            return False
+        rc, outcomes, combined = res
+        outcome = outcomes.get(test_name)
+        self.assertEqual(rc, 0, f"Isolated UI subprocess failed (rc={rc}):\n{combined[-2000:]}")
+        self.assertEqual(outcome, "PASSED", f"{test_name} did not pass in subprocess (outcome={outcome}):\n{combined[-2000:]}")
+        return True
+
     def setUp(self):
+        if getattr(self.__class__, "_subproc_run", None) is not None:
+            return
         if not self.root:
             self.skipTest("Headless environment: Tk root unavailable")
 
@@ -117,6 +140,8 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
         self.roster_mgr = EventRosterManager(self.vault)
 
     def tearDown(self):
+        if getattr(self.__class__, "_subproc_run", None) is not None:
+            return
         self._wait_patch.stop()
         self._msg_info.stop()
         self._msg_warn.stop()
@@ -159,8 +184,55 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
                     f"[{dlg_name} @ {int(scale*100)}%] Button '{btn.cget('text')}' has crushed height: {btn.winfo_height()}",
                 )
 
+        # Also assert zero horizontal text/widget truncation for all mapped labels, checks, radios, and buttons
+        def _walk_trunc(widget: tk.Misc, container_right: int):
+            w_right = container_right
+            if widget is not dlg and widget.winfo_width() > 1:
+                w_right = min(container_right, widget.winfo_rootx() + widget.winfo_width())
+            for child in widget.winfo_children():
+                if not child.winfo_ismapped():
+                    continue
+                if isinstance(
+                    child,
+                    (
+                        ttk.Button,
+                        tk.Button,
+                        ttk.Label,
+                        tk.Label,
+                        ttk.Checkbutton,
+                        tk.Checkbutton,
+                        ttk.Radiobutton,
+                        tk.Radiobutton,
+                    ),
+                ):
+                    try:
+                        txt = child.cget("text")
+                    except Exception:
+                        txt = ""
+                    if not txt:
+                        continue
+                    req_w = child.winfo_reqwidth()
+                    act_w = child.winfo_width()
+                    c_right_req = child.winfo_rootx() + req_w
+                    self.assertLessEqual(
+                        req_w,
+                        act_w + 2,
+                        f"[{dlg_name} @ {int(scale*100)}%] {type(child).__name__} truncated: reqwidth={req_w} > width={act_w} ({txt!r})",
+                    )
+                    self.assertLessEqual(
+                        c_right_req,
+                        min(w_right, dlg_right) + 2,
+                        f"[{dlg_name} @ {int(scale*100)}%] {type(child).__name__} clipped right: {c_right_req} > {min(w_right, dlg_right)} ({txt!r})",
+                    )
+                else:
+                    _walk_trunc(child, w_right)
+
+        _walk_trunc(dlg, dlg_right)
+
     def test_01_forgot_passphrase_dialog_matching_and_buttons(self):
         """Test ForgotPassphraseDialog case-insensitive ERASE VAULT, whitespace, and live match."""
+        if self._maybe_assert_subproc("test_01_forgot_passphrase_dialog_matching_and_buttons"):
+            return
         for scale in [1.0, 1.25, 1.5, 1.75]:
             theme.apply_global_theme(self.root, scale=scale, force=True)
             theme.init_theme_fonts(self.root, scale=scale)
@@ -195,6 +267,8 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
 
     def test_02_vault_dialogs_geometry_and_scaling(self):
         """Test all Vault dialogs under 100%, 125%, 150%, 175% scaling."""
+        if self._maybe_assert_subproc("test_02_vault_dialogs_geometry_and_scaling"):
+            return
         for scale in [1.0, 1.25, 1.5, 1.75]:
             theme.apply_global_theme(self.root, scale=scale, force=True)
             theme.init_theme_fonts(self.root, scale=scale)
@@ -254,8 +328,16 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
             self.assertFalse(d_bulk.status_lbl.winfo_viewable())
             d_bulk.destroy()
 
+            # 8. VaultRequiredForTranscriptionDialog
+            d_req = VaultRequiredForTranscriptionDialog(self.root, action="full transcription")
+            d_req.update_idletasks()
+            self._assert_buttons_inside_dialog(d_req, "VaultRequiredForTranscriptionDialog", scale)
+            d_req.destroy()
+
     def test_03_roster_and_session_dialogs(self):
         """Test EventRosterDialog, SessionConfigDialog, ReidentifyDialog, RosterDialog, TextSizeDialog."""
+        if self._maybe_assert_subproc("test_03_roster_and_session_dialogs"):
+            return
         for scale in [1.0, 1.25, 1.5, 1.75]:
             theme.apply_global_theme(self.root, scale=scale, force=True)
             theme.init_theme_fonts(self.root, scale=scale)
@@ -316,6 +398,8 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
 
     def test_04_stage3_dialogs(self):
         """Test ReTranscribeDialog, TranscriptEditorDialog, and Stage 3 popups."""
+        if self._maybe_assert_subproc("test_04_stage3_dialogs"):
+            return
         ctx = EventContext()
         ctx.event_dir_var.set(self.temp_dir)
         stage3 = Stage3Tab(self.root, ctx=ctx, status_callback=lambda _s: None, vault=self.vault)
@@ -401,6 +485,8 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
 
     def test_05_about_and_stage2_dialogs(self):
         """Test About dialog and Stage 2 dialogs at all scaling factors."""
+        if self._maybe_assert_subproc("test_05_about_and_stage2_dialogs"):
+            return
         ctx = EventContext()
         ctx.event_dir_var.set(self.temp_dir)
         stage2 = Stage2Tab(self.root, ctx=ctx, status_callback=lambda _s: None, vault=self.vault)
@@ -429,12 +515,12 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
             dlg_sel.title("Select Event")
             dlg_sel.minsize(360, 280)
             dlg_sel.resizable(True, True)
-            theme.center_dialog(dlg_sel, stage2, width=440, height=340, min_width=360, min_height=280)
             btn_box = ttk.Frame(dlg_sel)
             btn_box.pack(fill=tk.X, side=tk.BOTTOM, padx=10, pady=8)
             ttk.Button(btn_box, text="Select", command=dlg_sel.destroy).pack(side=tk.RIGHT, padx=4)
             ttk.Button(btn_box, text="Cancel", command=dlg_sel.destroy).pack(side=tk.RIGHT)
             ttk.Label(dlg_sel, text="Available Events:", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=10, pady=8)
+            theme.center_dialog(dlg_sel, stage2, width=440, height=340, min_width=360, min_height=280)
             dlg_sel.update_idletasks()
             self._assert_buttons_inside_dialog(dlg_sel, "SelectEventDialog", scale)
             dlg_sel.destroy()
@@ -444,7 +530,6 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
             dlg_rn.title("Rename Speaker (Speaker 1)")
             dlg_rn.minsize(320, 150)
             dlg_rn.resizable(True, True)
-            theme.center_dialog(dlg_rn, stage2, width=380, height=180, min_width=320, min_height=150)
             btn_box2 = ttk.Frame(dlg_rn)
             btn_box2.pack(fill=tk.X, side=tk.BOTTOM, pady=8, padx=10)
             ttk.Button(btn_box2, text="Save", command=dlg_rn.destroy).pack(side=tk.RIGHT, padx=4)
@@ -452,6 +537,7 @@ class TestDialogGeometryAndScaling(unittest.TestCase):
             ttk.Label(dlg_rn, text="Enter Speaker Name:").pack(pady=(12, 4), padx=10)
             entry = ttk.Entry(dlg_rn, width=32)
             entry.pack(pady=4, padx=10, fill=tk.X)
+            theme.center_dialog(dlg_rn, stage2, width=380, height=180, min_width=320, min_height=150)
             dlg_rn.update_idletasks()
             self._assert_buttons_inside_dialog(dlg_rn, "RenameSpeakerDialog", scale)
             dlg_rn.destroy()

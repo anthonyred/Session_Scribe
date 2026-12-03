@@ -136,6 +136,68 @@ def manifest_belongs_to_event(
     return True
 
 
+def get_manifest_event_id(manifest: Optional[Dict[str, Any]]) -> str:
+    """Extract event_id from either top-level manifest or nested manifest['event']."""
+    if not isinstance(manifest, dict):
+        return ""
+    eid = manifest.get("event_id") or (manifest.get("event") or {}).get("event_id") or ""
+    return str(eid).strip()
+
+
+def resolve_media_path_in_event(
+    recorded_path: str,
+    filename: str,
+    event_root: str,
+    subfolder: str = "Videos",
+) -> Optional[str]:
+    """
+    Resolve an event media file cleanly when files were moved between data/ and
+    data/Videos (or data/Photos) after detection.
+    Never resolves outside *event_root*. Returns None if no existing file is found.
+    """
+    if not event_root:
+        return recorded_path if (recorded_path and os.path.isfile(recorded_path)) else None
+
+    fname = filename or (os.path.basename(recorded_path) if recorded_path else "")
+    candidates: List[str] = []
+    if recorded_path:
+        candidates.append(recorded_path)
+    if fname:
+        candidates.extend([
+            os.path.join(event_root, "data", subfolder, fname),
+            os.path.join(event_root, subfolder, fname),
+            os.path.join(event_root, "data", fname),
+            os.path.join(event_root, fname),
+        ])
+
+    seen = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        norm = normalize_path(cand)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if is_under_root(cand, event_root) and os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return None
+
+
+def resolve_clip_media_path(
+    clip_or_path: Any,
+    event_root: str,
+    clip_name: str = "",
+) -> Optional[str]:
+    """Resolve a clip dict or path string to an existing media file under *event_root*."""
+    if isinstance(clip_or_path, dict):
+        rec_path = clip_or_path.get("path") or ""
+        fname = clip_name or clip_or_path.get("name") or clip_or_path.get("filename") or ""
+    else:
+        rec_path = str(clip_or_path or "")
+        fname = clip_name or (os.path.basename(rec_path) if rec_path else "")
+    return resolve_media_path_in_event(rec_path, fname, event_root, subfolder="Videos")
+
+
 def validate_clips_for_event(clips: List[Dict[str, Any]], event_root: str) -> List[str]:
     errors: List[str] = []
     for clip in clips:
@@ -144,10 +206,14 @@ def validate_clips_for_event(clips: List[Dict[str, Any]], event_root: str) -> Li
         if not path:
             errors.append(f"Clip '{name}' has no path in the manifest.")
             continue
-        if not os.path.isfile(path):
-            errors.append(f"Clip file is missing: {path}")
         if not is_under_root(path, event_root):
             errors.append(f"Clip is outside the selected event root:\n  {path}")
+            continue
+        resolved = resolve_clip_media_path(clip, event_root)
+        if resolved:
+            clip["path"] = resolved
+        else:
+            errors.append(f"Clip file is missing: {path}")
     return errors
 
 

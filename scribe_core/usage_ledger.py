@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from scribe_core.subprocess_utils import run_hidden
+
 logger = logging.getLogger(__name__)
 
 # IST timezone: UTC+5:30
@@ -122,7 +124,7 @@ class LocalComputeSampler:
             "--format=csv,noheader,nounits",
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=2.0)
+            res = run_hidden(cmd, capture_output=True, text=True, check=True, timeout=2.0)
             line = res.stdout.strip()
             if line:
                 parts = [p.strip() for p in line.split(",")]

@@ -269,6 +269,7 @@ class VaultV2StorageEngine:
         dimension: int = 256,
         model_version: str = "1.0.0",
         model_revision: str = "837717ddb9ff5507820346191109dc79c958d614",
+        sample_sources: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """
         Encrypts and stores an acoustic voice embedding vector in Zone 2.
@@ -286,6 +287,7 @@ class VaultV2StorageEngine:
             "dimension": dimension,
             "sample_count": len(sample_names or []),
             "sample_names": sample_names or [],
+            "sample_sources": sample_sources or [],
             "quarantine": {
                 "is_quarantined": False,
                 "quarantine_timestamp_utc": None,
@@ -474,6 +476,19 @@ class VaultV2StorageEngine:
             return emb
         except Exception:
             return None
+
+    def get_sample_sources(self, spk_id: str) -> List[Dict[str, Any]]:
+        """Returns source file and time-range hold-out metadata stored in Zone 2."""
+        try:
+            meta, _ = self.read_biometric_record(spk_id)
+            sources = meta.get("sample_sources", [])
+            return sources if isinstance(sources, list) else []
+        except Exception:
+            return []
+
+    def set_sample_sources(self, spk_id: str, sample_sources: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Backfills or updates hold-out sample source/time-range metadata in Zone 2."""
+        return self.update_biometric_record(spk_id, {"sample_sources": list(sample_sources)})
 
     # ------------------------------------------------------------------
     # Security Verification: Plaintext Canary Scan

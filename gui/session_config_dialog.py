@@ -78,15 +78,14 @@ class SessionConfigDialog(tk.Toplevel):
 
         self._build_ui()
         self._on_type_changed()
-        self.bind("<Configure>", self._on_configure)
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: self.lbl_info.configure(wraplength=max(200, w - 48))
+            if hasattr(self, "lbl_info") and self.lbl_info.winfo_exists()
+            else None,
+        )
         self.bind("<Escape>", lambda _e: self.destroy())
         theme.center_dialog(self, parent, width=660, height=600, min_width=560, min_height=480)
-
-    def _on_configure(self, event) -> None:
-        if event.widget == self:
-            avail = max(200, event.width - 48)
-            if hasattr(self, "lbl_info") and self.lbl_info.winfo_exists():
-                self.lbl_info.configure(wraplength=avail)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=14)
@@ -138,7 +137,7 @@ class SessionConfigDialog(tk.Toplevel):
             value="solo",
             command=self._on_type_changed,
         )
-        rb_solo.pack(side=tk.LEFT, padx=(0, 20))
+        rb_solo.pack(anchor=tk.W, fill=tk.X, pady=(0, 4))
 
         rb_panel = ttk.Radiobutton(
             row_type,
@@ -147,7 +146,7 @@ class SessionConfigDialog(tk.Toplevel):
             value="panel",
             command=self._on_type_changed,
         )
-        rb_panel.pack(side=tk.LEFT)
+        rb_panel.pack(anchor=tk.W, fill=tk.X)
 
         # Dynamic Options Area
         self.dynamic_frame = ttk.Frame(container)
@@ -188,8 +187,13 @@ class SessionConfigDialog(tk.Toplevel):
         check_box_frame = ttk.Frame(canvas)
         win_id = canvas.create_window((0, 0), window=check_box_frame, anchor="nw")
 
+        last_sr = [None]
+
         def _sync_scroll(_event=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+            sr = canvas.bbox("all")
+            if sr and sr != last_sr[0]:
+                last_sr[0] = sr
+                canvas.configure(scrollregion=sr)
         check_box_frame.bind("<Configure>", _sync_scroll)
 
         # Populate options

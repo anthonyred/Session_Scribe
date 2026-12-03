@@ -259,6 +259,7 @@ def execute_clip_retranscription(
     mode: str = "compare",
     api_key: Optional[str] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    vault: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Execute real transcription for a single clip in Replace or Compare mode.
@@ -271,6 +272,10 @@ def execute_clip_retranscription(
     - Persists run metadata into {clip_name}_runs.json, updates transcripts if primary,
       and logs real rows to attempts.csv, runs.csv, and ledger.jsonl.
     """
+    from scribe_core.voice_vault import require_unlocked_vault
+    if vault is not None:
+        require_unlocked_vault(vault, action="re-transcription")
+
     from scribe_core.transcribe_worker import resolve_ffmpeg, extract_audio_slice, format_offset_timestamp
 
     clip_name = clip_dict.get("name", "")

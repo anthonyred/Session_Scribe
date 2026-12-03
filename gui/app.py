@@ -40,6 +40,7 @@ from .enrollment_dialog import VoiceProfileEnrollmentDialog
 from scribe_core.vault_v2 import VaultV2StorageEngine
 from scribe_core.enrollment_manager import EnrollmentManager
 from scribe_core.voice_vault import VoiceVault
+from scribe_core.subprocess_utils import install_hidden_subprocess_defaults
 from . import theme
 from . import ui_settings
 
@@ -51,6 +52,7 @@ class SessionScribeApp(tk.Tk):
     """Main application window with stage tabs and hardware status."""
 
     def __init__(self):
+        install_hidden_subprocess_defaults()
         theme.make_dpi_aware()
         super().__init__()
 
@@ -89,6 +91,12 @@ class SessionScribeApp(tk.Tk):
 
         self.geometry(f"{init_w}x{init_h}+{init_x}+{init_y}")
         self.minsize(1000, 640)
+        if bool(self.ui_prefs.get("window_maximized", False)):
+            try:
+                self.update_idletasks()
+                self.state("zoomed")
+            except Exception:
+                pass
 
         # Apply central theme (System, Light, or Dark)
         self._effective_theme = theme.apply_global_theme(
@@ -341,20 +349,38 @@ class SessionScribeApp(tk.Tk):
                     self.after_cancel(self._cfg_after_id)
                 except Exception:
                     pass
-            self._cfg_after_id = self.after(120, self._handle_window_resize_or_move)
+            self._cfg_after_id = self.after(300, self._handle_window_resize_or_move)
 
     def _handle_window_resize_or_move(self):
+        self._cfg_after_id = None
         try:
-            w = self.winfo_width()
-            h = self.winfo_height()
-            x = self.winfo_x()
-            y = self.winfo_y()
-            if w > 200 and h > 200:
-                self.ui_prefs["window_width"] = w
-                self.ui_prefs["window_height"] = h
-                self.ui_prefs["window_x"] = x
-                self.ui_prefs["window_y"] = y
-                ui_settings.save_ui_settings(self.ui_prefs)
+            if not self.winfo_exists():
+                return
+            is_zoomed = self.state() == "zoomed"
+            if not is_zoomed:
+                w = self.winfo_width()
+                h = self.winfo_height()
+                x = self.winfo_x()
+                y = self.winfo_y()
+                if w > 200 and h > 200:
+                    changed = (
+                        self.ui_prefs.get("window_width") != w
+                        or self.ui_prefs.get("window_height") != h
+                        or self.ui_prefs.get("window_x") != x
+                        or self.ui_prefs.get("window_y") != y
+                        or bool(self.ui_prefs.get("window_maximized", False)) is not False
+                    )
+                    if changed:
+                        self.ui_prefs["window_width"] = w
+                        self.ui_prefs["window_height"] = h
+                        self.ui_prefs["window_x"] = x
+                        self.ui_prefs["window_y"] = y
+                        self.ui_prefs["window_maximized"] = False
+                        ui_settings.save_ui_settings(self.ui_prefs)
+            else:
+                if bool(self.ui_prefs.get("window_maximized", False)) is not True:
+                    self.ui_prefs["window_maximized"] = True
+                    ui_settings.save_ui_settings(self.ui_prefs)
 
             # Check for monitor move / DPI change
             hwnd = self.winfo_id()
@@ -786,10 +812,10 @@ class SessionScribeApp(tk.Tk):
         )
         lbl_desc.pack(pady=(10, 14), fill=tk.X)
 
-        def _on_about_cfg(e):
-            if e.widget == dlg and lbl_desc.winfo_exists():
-                lbl_desc.configure(wraplength=max(200, e.width - 48))
-        dlg.bind("<Configure>", _on_about_cfg)
+        theme.bind_debounced_width_configure(
+            dlg,
+            lambda w: lbl_desc.configure(wraplength=max(200, w - 48)) if lbl_desc.winfo_exists() else None,
+        )
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
         theme.center_dialog(dlg, self, width=500, height=380, min_width=440, min_height=320)
@@ -868,6 +894,7 @@ class SessionScribeApp(tk.Tk):
 
 
 def launch_gui():
+    install_hidden_subprocess_defaults()
     from .app_logging import setup_app_logging, show_fatal_startup_error
     from .single_instance import SingleInstanceManager
 

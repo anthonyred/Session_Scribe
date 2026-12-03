@@ -23,7 +23,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import os
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -172,6 +174,8 @@ class EnrollmentManager:
         time_range: Optional[Tuple[float, float]] = None,
         override_borderline: bool = False,
         confirm_inconsistency: bool = False,
+        progress_callback: Optional[Callable[[str, Optional[float]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[bool, str, Optional[PendingSample], Optional[QualityCheckResult]]:
         """
         Inspects a sample in memory (FFmpeg extraction, quality checks, embedding,
@@ -180,22 +184,49 @@ class EnrollmentManager:
         if len(session.samples) >= MAX_ENROLLMENT_SAMPLES:
             return False, f"Maximum of {MAX_ENROLLMENT_SAMPLES} samples already reached for this session.", None, None
 
+        def _cancelled() -> bool:
+            return bool(cancel_event is not None and cancel_event.is_set())
+
+        if _cancelled():
+            return False, "Inspection cancelled.", None, None
+
         # 1. Extract 16 kHz mono WAV via FFmpeg pipe into memory
+        if progress_callback:
+            progress_callback("Extracting audio", 10.0)
         try:
-            wav_bytes = extract_audio_in_memory(source_media_path, time_range=time_range)
+            wav_bytes = extract_audio_in_memory(
+                source_media_path,
+                time_range=time_range,
+                cancel_event=cancel_event,
+            )
         except Exception as e:
             logger.error("Audio extraction failed: %s", e)
             return False, f"Audio extraction error: {e}", None, None
 
-        # 2. Acoustic Quality Checks
-        quality = evaluate_sample_quality(wav_bytes, override_borderline=override_borderline)
+        if _cancelled():
+            return False, "Inspection cancelled.", None, None
+
+        # 2. Acoustic Quality Checks (Checking quality -> Detecting speakers)
+        quality = evaluate_sample_quality(
+            wav_bytes,
+            override_borderline=override_borderline,
+            progress_callback=progress_callback,
+        )
+        if _cancelled():
+            return False, "Inspection cancelled.", None, quality
         if quality.verdict == "CLEAR_FAIL":
+            if progress_callback:
+                progress_callback("Done", 100.0)
             return False, quality.failure_reason or "Acoustic quality check failed.", None, quality
 
         if quality.verdict == "BORDERLINE" and not override_borderline:
+            if progress_callback:
+                progress_callback("Done", 100.0)
             return False, f"Borderline quality ({quality.failure_reason}). Check 'Accept Anyway' to allow.", None, quality
 
         # 3. Decode audio data in memory for neural embedding
+        if progress_callback:
+            progress_callback("Creating voiceprint", 80.0)
         try:
             audio_data, sr = sf.read(io.BytesIO(wav_bytes))
             if audio_data.ndim > 1:
@@ -204,12 +235,18 @@ class EnrollmentManager:
         except Exception as e:
             return False, f"Failed to parse audio array: {e}", None, quality
 
+        if _cancelled():
+            return False, "Inspection cancelled.", None, quality
+
         # 4. Neural embedding computation (hardware-isolated, VRAM-guarded)
         try:
             emb = self.embedding_engine.compute_embedding(audio_data, sample_rate=sr)
         except Exception as e:
             logger.error("Embedding computation failed: %s", e)
             return False, f"Neural embedding error: {e}", None, quality
+
+        if _cancelled():
+            return False, "Inspection cancelled.", None, quality
 
         # 5. Cross-Sample Consistency Check
         is_inconsistent = False
@@ -258,6 +295,8 @@ class EnrollmentManager:
             is_inconsistent=is_inconsistent,
             consistency_similarity=consistency_sim,
         )
+        if progress_callback:
+            progress_callback("Done", 100.0)
         return True, "Sample successfully inspected.", pending, quality
 
     def stage_sample(
@@ -372,6 +411,25 @@ class EnrollmentManager:
             combined_bytes = combined_emb.tobytes()
 
             sample_names = [s.sample_name for s in approved_samples]
+            sample_sources = []
+            for s in approved_samples:
+                dur_s = (
+                    round(len(s.audio_data) / 16000.0, 3)
+                    if len(s.audio_data) > 0
+                    else round(float(getattr(s.quality_report, "duration_sec", 0.0)), 3)
+                )
+                tr = (
+                    [round(float(s.time_range[0]), 3), round(float(s.time_range[1]), 3)]
+                    if s.time_range is not None
+                    else [0.0, dur_s]
+                )
+                src_path = os.path.abspath(s.source_path) if s.source_path else ""
+                sample_sources.append({
+                    "sample_name": s.sample_name,
+                    "source_file": src_path,
+                    "source_name": os.path.basename(src_path) if src_path else "",
+                    "time_range": tr,
+                })
 
             # 2. Write Encrypted Reference WAVs to Biometric Zone (Zone 2)
             for s in approved_samples:
@@ -390,6 +448,7 @@ class EnrollmentManager:
                 dimension=len(combined_emb),
                 model_version=model_ver,
                 model_revision=model_rev,
+                sample_sources=sample_sources,
             )
 
             # 4. Write Identity Record to Identity Zone (Zone 1)

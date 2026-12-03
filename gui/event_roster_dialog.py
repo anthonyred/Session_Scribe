@@ -56,15 +56,14 @@ class EventRosterDialog(tk.Toplevel):
 
         self._build_ui()
         self._refresh_tables()
-        self.bind("<Configure>", self._on_configure)
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: self.lbl_info.configure(wraplength=max(240, w - 48))
+            if hasattr(self, "lbl_info") and self.lbl_info.winfo_exists()
+            else None,
+        )
         self.bind("<Escape>", lambda _e: self.destroy())
         theme.center_dialog(self, parent, width=840, height=660, min_width=700, min_height=520)
-
-    def _on_configure(self, event) -> None:
-        if event.widget == self:
-            avail = max(240, event.width - 48)
-            if hasattr(self, "lbl_info") and self.lbl_info.winfo_exists():
-                self.lbl_info.configure(wraplength=avail)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=12)
@@ -166,14 +165,14 @@ class EventRosterDialog(tk.Toplevel):
             command=self._on_quarantine_profile,
             state=tk.DISABLED,
         )
-        self.btn_quarantine_profile.pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_quarantine_profile.pack(fill=tk.X, pady=(0, 4))
 
         self.btn_quarantine_mgr = ttk.Button(
             vault_btn_bar,
             text="Quarantine Manager...",
             command=self._on_open_quarantine_manager,
         )
-        self.btn_quarantine_mgr.pack(side=tk.LEFT)
+        self.btn_quarantine_mgr.pack(fill=tk.X)
 
         # Center Action Buttons
         center_btns = ttk.Frame(dual_pane, padding=6)
@@ -229,17 +228,19 @@ class EventRosterDialog(tk.Toplevel):
         role_bar = ttk.Frame(right_frame)
         role_bar.pack(fill=tk.X, pady=(6, 0))
 
-        ttk.Label(role_bar, text="Role:").pack(side=tk.LEFT, padx=(0, 4))
-        self.combo_role = ttk.Combobox(role_bar, values=ALLOWED_ROLES, state="readonly", width=12)
+        role_row1 = ttk.Frame(role_bar)
+        role_row1.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(role_row1, text="Role:").pack(side=tk.LEFT, padx=(0, 4))
+        self.combo_role = ttk.Combobox(role_row1, values=ALLOWED_ROLES, state="readonly", width=16)
         self.combo_role.set("Speaker")
-        self.combo_role.pack(side=tk.LEFT, padx=(0, 4))
+        self.combo_role.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.btn_change_role = ttk.Button(
             role_bar,
             text="Change Role",
             command=self._change_selected_role,
             state=tk.DISABLED,
         )
-        self.btn_change_role.pack(side=tk.LEFT)
+        self.btn_change_role.pack(fill=tk.X)
 
     def _refresh_tables(self) -> None:
         """Populates left and right treeviews."""

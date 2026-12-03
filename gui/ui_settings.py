@@ -46,6 +46,7 @@ def default_ui_settings() -> Dict[str, Any]:
         "window_height": 0,
         "window_x": -1,
         "window_y": -1,
+        "window_maximized": False,
         "column_widths": {},
         "vault_setup_skipped": False,
     }
@@ -78,6 +79,8 @@ def load_ui_settings(custom_path: Optional[str] = None) -> Dict[str, Any]:
                     data["window_x"] = int(sec.get("window_x", "-1"))
                 if "window_y" in sec:
                     data["window_y"] = int(sec.get("window_y", "-1"))
+                if "window_maximized" in sec:
+                    data["window_maximized"] = sec.getboolean("window_maximized", fallback=False)
                 if "vault_setup_skipped" in sec:
                     data["vault_setup_skipped"] = sec.getboolean("vault_setup_skipped", fallback=False)
             if "Preferences" in cp:
@@ -125,6 +128,7 @@ def save_ui_settings(settings: Dict[str, Any], custom_path: Optional[str] = None
         "window_height": int(settings.get("window_height", 0)),
         "window_x": int(settings.get("window_x", -1)),
         "window_y": int(settings.get("window_y", -1)),
+        "window_maximized": bool(settings.get("window_maximized", False)),
         "column_widths": {str(k): v for k, v in settings.get("column_widths", {}).items() if isinstance(v, dict)},
         "vault_setup_skipped": bool(settings.get("vault_setup_skipped", False)),
     }
@@ -144,6 +148,7 @@ def save_ui_settings(settings: Dict[str, Any], custom_path: Optional[str] = None
             "window_height": str(clean_data["window_height"]),
             "window_x": str(clean_data["window_x"]),
             "window_y": str(clean_data["window_y"]),
+            "window_maximized": str(clean_data["window_maximized"]).lower(),
         }
         cp["Preferences"] = {
             "vault_setup_skipped": str(clean_data["vault_setup_skipped"]).lower(),

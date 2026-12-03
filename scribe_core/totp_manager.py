@@ -118,22 +118,27 @@ class TOTPManager:
         qr.make(fit=True)
         return qr.make_image(fill_color="black", back_color="white")
 
+    def verify_initial_code(self, secret: str, verification_code: str) -> Tuple[bool, str]:
+        """Validates a TOTP setup code against a secret without writing disk state."""
+        if pyotp is None:
+            return False, "pyotp library is not installed."
+        norm_secret = secret.strip().replace(" ", "").upper()
+        totp = pyotp.TOTP(norm_secret)
+        if not totp.verify(verification_code.strip(), valid_window=1):
+            return False, "Invalid TOTP code. Check your authenticator app time."
+        return True, norm_secret
+
     def enroll_secret(self, master_key: bytes, secret: str, verification_code: str) -> Tuple[bool, str]:
         """
         Validates the initial setup code and wraps the TOTP secret under master key.
         Saves the encrypted blob to totp.dat atomically.
         """
-        if pyotp is None:
-            return False, "pyotp library is not installed."
-
-        secret = secret.strip().replace(" ", "").upper()
-        totp = pyotp.TOTP(secret)
-        # Verify initial code strictly against current time slice
+        ok, res = self.verify_initial_code(secret, verification_code)
+        if not ok:
+            return False, res
+        secret = res
         current_time = time.time()
         time_step = int(current_time // 30)
-
-        if not totp.verify(verification_code.strip(), valid_window=1):
-            return False, "Invalid TOTP code. Check your authenticator app time."
 
         # Wrap secret under master key
         try:

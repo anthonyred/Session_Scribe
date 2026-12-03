@@ -39,6 +39,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import sys
@@ -62,7 +63,12 @@ from gui.enrollment_dialog import VoiceProfileEnrollmentDialog
 from scribe_core.combined_transcripts import is_completed_transcript_file
 from scribe_core.multi_speaker import substitute_line_start_speaker_tags
 from scribe_core.voice_vault import VoiceVault
-from gui.vault_dialog import VaultStatusChip, ensure_vault_unlocked_preflight
+from gui.vault_dialog import (
+    UnlockVaultDialog,
+    VaultStatusChip,
+    ensure_vault_unlocked_for_transcription,
+    ensure_vault_unlocked_preflight,
+)
 from scribe_core.clip_state import (
     read_clip as _state_read_clip,
     compute_transcript_hash,
@@ -89,7 +95,9 @@ from scribe_core.usage_ledger import UsageLedger
 from scribe_core.event_paths import (
     derive_event_paths,
     format_paths_log_header,
+    get_manifest_event_id,
     manifest_belongs_to_event,
+    resolve_clip_media_path,
     save_glossary,
     validate_clips_for_event,
 )
@@ -172,9 +180,14 @@ def _clip_disk_status(clip: dict, paths: dict, current_ghash: str) -> str:
 
     Possible values: Pending | Done | Done (test) | Edited | Diff settings | File missing
     """
-    clip_path = clip.get("path", "")
-    if clip_path and not os.path.isfile(clip_path):
-        return "File missing"
+    resolved_path = resolve_clip_media_path(clip, paths.get("event_root", ""))
+    if resolved_path:
+        clip["path"] = resolved_path
+        clip_path = resolved_path
+    else:
+        clip_path = clip.get("path", "")
+        if clip_path:
+            return "File missing"
 
     stem, _ = os.path.splitext(clip.get("name", ""))
     if not stem:
@@ -516,33 +529,44 @@ class TranscriptEditorDialog(tk.Toplevel):
 
         self._opened_content_hash = compute_transcript_hash(self.target_txt)
 
-        theme.center_dialog(self, parent, width=780, height=560, min_width=680, min_height=480)
+        theme.style_toplevel(self)
+        theme.center_dialog(self, parent, width=960, height=620, min_width=760, min_height=480)
         self.transient(parent)
+        theme.enable_window_buttons(self, maximize=True, minimize=False)
         self._update_title()
 
         self._build_ui()
         self._bind_events()
+        self.refresh_theme()
+        theme.register_theme_dialog(self, self.refresh_theme)
         self.protocol("WM_DELETE_WINDOW", self._on_close_requested)
         self.focus_set()
 
     def _build_ui(self):
         # Text area created first so zoomer can attach
         self.text_frame = ttk.Frame(self)
-        self.txt_widget = scrolledtext.ScrolledText(
+        self.txt_vscroll = ttk.Scrollbar(self.text_frame, orient=tk.VERTICAL)
+        self.txt_widget = tk.Text(
             self.text_frame,
             wrap=tk.WORD,
-            font=("Consolas", 10),
+            font="SS_Code",
             undo=True,
             maxundo=-1,
             autoseparators=True,
+            spacing1=2,
+            spacing3=4,
+            yscrollcommand=self.txt_vscroll.set,
         )
-        self.txt_widget.pack(fill=tk.BOTH, expand=True)
+        self.txt_vscroll.configure(command=self.txt_widget.yview)
+        self.txt_widget.vbar = self.txt_vscroll
+        self.txt_vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.txt_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         # Resolve aliases to decrypted names for viewing if vault is unlocked
         display_content = self._original_content
         self._alias_to_name_map: Dict[str, str] = {}
         if self.stage3_tab.vault.is_unlocked():
-            event_id = self.stage3_tab.manifest_data.get("event_id", "") if self.stage3_tab.manifest_data else ""
+            event_id = get_manifest_event_id(self.stage3_tab.manifest_data)
             if event_id:
                 try:
                     roster_mgr = EventRosterManager(self.stage3_tab.vault)
@@ -552,12 +576,21 @@ class TranscriptEditorDialog(tk.Toplevel):
                     pass
 
         self.txt_widget.insert(tk.END, display_content)
+        self._apply_structural_tags()
         self.txt_widget.edit_modified(False)
         self.txt_widget.configure(state="disabled")
 
-        # Configure search highlighting tags
-        self.txt_widget.tag_configure("find_match", background="#ffe082", foreground="#000000")
-        self.txt_widget.tag_configure("find_active", background="#ff9800", foreground="#ffffff")
+        # Configure search highlighting tags (colors applied in refresh_theme)
+        self.txt_widget.tag_configure(
+            "find_match",
+            background=theme.COLOR_FIND_MATCH_BG,
+            foreground=theme.COLOR_FIND_MATCH_FG,
+        )
+        self.txt_widget.tag_configure(
+            "find_active",
+            background=theme.COLOR_FIND_ACTIVE_BG,
+            foreground=theme.COLOR_FIND_ACTIVE_FG,
+        )
         try:
             self.txt_widget.tag_raise("find_match", tk.SEL)
         except Exception:
@@ -578,28 +611,42 @@ class TranscriptEditorDialog(tk.Toplevel):
         toolbar = ttk.Frame(self, padding=(8, 6))
         toolbar.pack(fill=tk.X, side=tk.TOP)
 
-        # Row 1: Header information (truncates with tooltip if too long)
+        # Row 1: Header information (wraps cleanly on resize, full text in tooltip)
         hdr_row = ttk.Frame(toolbar)
         hdr_row.pack(fill=tk.X, pady=(0, 4))
 
         speaker_name = self.clip.get("speaker", "Unknown")
-        full_info = f"Clip: {self.clip_name}   |   Speaker: {speaker_name}   |   Location: {self.loc_desc}"
-        display_info = full_info if len(full_info) <= 75 else full_info[:72] + "..."
-        lbl_info = ttk.Label(hdr_row, text=display_info, font="SS_BodyBold")
-        lbl_info.pack(side=tk.LEFT)
-        theme.ToolTip(lbl_info, full_info)
+        self._full_header_info = (
+            f"Clip: {self.clip_name}   |   Speaker: {speaker_name}   |   Location: {self.loc_desc}"
+        )
+        self.lbl_info = ttk.Label(
+            hdr_row,
+            text=self._full_header_info,
+            font="SS_BodyBold",
+            justify=tk.LEFT,
+            anchor=tk.W,
+            wraplength=720,
+        )
+        self.lbl_info.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        theme.ToolTip(self.lbl_info, self._full_header_info)
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: self.lbl_info.configure(wraplength=max(260, w - 36))
+            if self.lbl_info.winfo_exists()
+            else None,
+        )
 
         # Row 2: Action buttons row
         btn_row = ttk.Frame(toolbar)
         btn_row.pack(fill=tk.X)
 
-        self.btn_save = ttk.Button(btn_row, text="Save", command=self.save_file, state=tk.DISABLED)
+        self.btn_save = ttk.Button(btn_row, text="Save", width=8, command=self.save_file, state=tk.DISABLED)
         self.btn_save.pack(side=tk.LEFT, padx=(0, 4))
 
-        self.btn_find = ttk.Button(btn_row, text="Find", command=self._open_find_bar)
+        self.btn_find = ttk.Button(btn_row, text="Find", width=8, command=self._open_find_bar)
         self.btn_find.pack(side=tk.LEFT, padx=4)
 
-        self.btn_mode = ttk.Button(btn_row, text="Edit", command=self._toggle_mode)
+        self.btn_mode = ttk.Button(btn_row, text="Edit", width=8, command=self._toggle_mode)
         self.btn_mode.pack(side=tk.LEFT, padx=4)
 
         # Zoom toolbar controls attached to right of btn_row
@@ -613,17 +660,19 @@ class TranscriptEditorDialog(tk.Toplevel):
         find_row = ttk.Frame(self.find_frame)
         find_row.pack(fill=tk.X)
 
+        ttk.Button(find_row, text="✕", width=3, command=self._hide_find_bar).pack(side=tk.RIGHT, padx=2)
+
         self.btn_toggle_replace = ttk.Button(
-            find_row, text="▼ Replace", width=10, command=self._toggle_replace_row
+            find_row, text="▼ Replace", width=9, command=self._toggle_replace_row
         )
-        self.btn_toggle_replace.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_toggle_replace.pack(side=tk.LEFT, padx=(0, 4))
 
-        ttk.Label(find_row, text="Find:").pack(side=tk.LEFT, padx=(0, 4))
-        self.find_entry = ttk.Entry(find_row, width=24)
-        self.find_entry.pack(side=tk.LEFT, padx=4)
+        ttk.Label(find_row, text="Find:").pack(side=tk.LEFT, padx=(0, 3))
+        self.find_entry = ttk.Entry(find_row, width=14)
+        self.find_entry.pack(side=tk.LEFT, padx=3)
 
-        ttk.Button(find_row, text="Next", command=self._find_next).pack(side=tk.LEFT, padx=2)
-        ttk.Button(find_row, text="Previous", command=self._find_prev).pack(side=tk.LEFT, padx=2)
+        ttk.Button(find_row, text="Next", width=6, command=self._find_next).pack(side=tk.LEFT, padx=2)
+        ttk.Button(find_row, text="Previous", width=8, command=self._find_prev).pack(side=tk.LEFT, padx=2)
 
         self.chk_case = ttk.Checkbutton(
             find_row,
@@ -631,7 +680,7 @@ class TranscriptEditorDialog(tk.Toplevel):
             variable=self.case_var,
             command=self._on_find_case_toggle,
         )
-        self.chk_case.pack(side=tk.LEFT, padx=6)
+        self.chk_case.pack(side=tk.LEFT, padx=3)
 
         self.chk_whole = ttk.Checkbutton(
             find_row,
@@ -639,12 +688,10 @@ class TranscriptEditorDialog(tk.Toplevel):
             variable=self.whole_word_var,
             command=self._on_find_case_toggle,
         )
-        self.chk_whole.pack(side=tk.LEFT, padx=6)
+        self.chk_whole.pack(side=tk.LEFT, padx=3)
 
-        self.lbl_find_status = ttk.Label(find_row, text="", font=("Segoe UI", 8), foreground=theme.COLOR_TEXT_SECONDARY)
-        self.lbl_find_status.pack(side=tk.LEFT, padx=8)
-
-        ttk.Button(find_row, text="✕", width=3, command=self._hide_find_bar).pack(side=tk.RIGHT, padx=2)
+        self.lbl_find_status = ttk.Label(find_row, text="", font="SS_Caption", foreground=theme.COLOR_TEXT_SECONDARY)
+        self.lbl_find_status.pack(side=tk.LEFT, padx=4)
 
         # Replace row (nested inside find_frame, toggled via btn_toggle_replace or Ctrl+H)
         self.replace_frame = ttk.Frame(self.find_frame, padding=(0, 4))
@@ -677,14 +724,104 @@ class TranscriptEditorDialog(tk.Toplevel):
         status_frame = ttk.Frame(self, padding=(8, 4))
         status_frame.pack(fill=tk.X, side=tk.BOTTOM)
 
-        self.status_lbl_var = tk.StringVar(value="Read mode — click 'Switch to Edit Mode' to make changes.")
-        ttk.Label(status_frame, textvariable=self.status_lbl_var, font=("Segoe UI", 8), foreground=theme.COLOR_TEXT_SECONDARY).pack(side=tk.LEFT)
+        self.status_lbl_var = tk.StringVar(value="Read mode — click 'Edit' to make changes.")
+        self.status_hint_lbl = ttk.Label(
+            status_frame,
+            textvariable=self.status_lbl_var,
+            font="SS_Caption",
+            foreground=theme.COLOR_TEXT_SECONDARY,
+        )
+        self.status_hint_lbl.pack(side=tk.LEFT)
 
         ttk.Button(status_frame, text="Close", command=self._on_close_requested).pack(side=tk.RIGHT, padx=4)
 
         # Pack text_frame below toolbar / find_frame
         self.text_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(2, 4))
 
+        self._update_replace_btn_states()
+
+    def _apply_structural_tags(self):
+        """Tag headers, timestamps, and speaker prefixes cleanly without altering text."""
+        txt = self.txt_widget
+        for tag in ("header_line", "speaker_tag", "timestamp_tag"):
+            txt.tag_remove(tag, "1.0", tk.END)
+        content = txt.get("1.0", "end-1c")
+        if not content:
+            return
+        header_prefixes = (
+            "Clip:",
+            "Speaker:",
+            "Session:",
+            "Model:",
+            "Engine:",
+            "Audio Duration:",
+            "Transcription Started:",
+            "Transcription Completed:",
+            "Transcription Duration:",
+            "Language:",
+        )
+        in_header = True
+        ts_pattern = re.compile(r"\[\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*->\s*\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)?\]")
+        spk_pattern = re.compile(r"^(?:\[[^\]]+\]\s*)?((?:S\d+|\[Overlapping\]|[^:\[\]\n]{1,48}):)")
+        for lineno, line in enumerate(content.splitlines(), 1):
+            stripped = line.strip()
+            if in_header:
+                if stripped.startswith("---"):
+                    txt.tag_add("header_line", f"{lineno}.0", f"{lineno}.end")
+                    in_header = False
+                    continue
+                if any(stripped.startswith(p) for p in header_prefixes):
+                    txt.tag_add("header_line", f"{lineno}.0", f"{lineno}.end")
+                    continue
+                if not stripped:
+                    continue
+                in_header = False
+            for m in ts_pattern.finditer(line):
+                txt.tag_add("timestamp_tag", f"{lineno}.{m.start()}", f"{lineno}.{m.end()}")
+            sm = spk_pattern.match(line)
+            if sm:
+                txt.tag_add("speaker_tag", f"{lineno}.{sm.start(1)}", f"{lineno}.{sm.end(1)}")
+
+    def refresh_theme(self):
+        """Update all editor surface, text, tag, and titlebar colors from active theme."""
+        theme.style_toplevel(self)
+        theme.enable_window_buttons(self, maximize=True, minimize=False)
+        is_readonly = self._mode == "read"
+        theme.style_code_panel(self.txt_widget, readonly=is_readonly)
+        if hasattr(self, "zoomer") and self.zoomer.current_zoom != self.zoomer.DEFAULT_ZOOM:
+            self.zoomer.set_zoom(self.zoomer.current_zoom)
+
+        self.txt_widget.tag_configure("header_line", foreground=theme.COLOR_EDITOR_HEADER_FG)
+        self.txt_widget.tag_configure("timestamp_tag", foreground=theme.COLOR_EDITOR_TIMESTAMP_FG)
+        self.txt_widget.tag_configure("speaker_tag", foreground=theme.COLOR_EDITOR_SPEAKER_FG, font="SS_CodeBold")
+        self.txt_widget.tag_configure(
+            "find_match",
+            background=theme.COLOR_FIND_MATCH_BG,
+            foreground=theme.COLOR_FIND_MATCH_FG,
+        )
+        self.txt_widget.tag_configure(
+            "find_active",
+            background=theme.COLOR_FIND_ACTIVE_BG,
+            foreground=theme.COLOR_FIND_ACTIVE_FG,
+        )
+        for lower_tag in ("header_line", "timestamp_tag", "speaker_tag"):
+            try:
+                self.txt_widget.tag_lower(lower_tag, tk.SEL)
+            except Exception:
+                pass
+        try:
+            self.txt_widget.tag_raise("find_match", tk.SEL)
+        except Exception:
+            pass
+        try:
+            self.txt_widget.tag_raise("find_active", "find_match")
+        except Exception:
+            pass
+
+        if hasattr(self, "lbl_find_status"):
+            self.lbl_find_status.configure(foreground=theme.COLOR_TEXT_SECONDARY)
+        if hasattr(self, "status_hint_lbl"):
+            self.status_hint_lbl.configure(foreground=theme.COLOR_TEXT_SECONDARY)
         self._update_replace_btn_states()
 
     def _bind_events(self):
@@ -794,19 +931,20 @@ class TranscriptEditorDialog(tk.Toplevel):
             self.btn_save.configure(state=tk.NORMAL)
             self.status_lbl_var.set("Edit mode — Ctrl+S to save, Ctrl+F to find, Ctrl+H to replace, Ctrl+Z to undo.")
             self._update_title()
-            self._update_replace_btn_states()
+            self.refresh_theme()
             self.txt_widget.focus_set()
         else:
             if self._is_dirty:
                 if not self.prompt_unsaved_if_dirty():
                     return
             self._mode = "read"
+            self._apply_structural_tags()
             self.txt_widget.configure(state="disabled")
             self.btn_mode.configure(text="Edit")
             self.btn_save.configure(state=tk.DISABLED)
-            self.status_lbl_var.set("Read mode — click 'Switch to Edit Mode' to make changes.")
+            self.status_lbl_var.set("Read mode — click 'Edit' to make changes.")
             self._update_title()
-            self._update_replace_btn_states()
+            self.refresh_theme()
 
     def _update_replace_btn_states(self):
         if self._mode == "read":
@@ -814,7 +952,7 @@ class TranscriptEditorDialog(tk.Toplevel):
             self.btn_replace.configure(state=tk.DISABLED)
             self.btn_replace_all.configure(state=tk.DISABLED)
             self.chk_allow_header.configure(state=tk.DISABLED)
-            self.lbl_replace_hint.configure(text="Switch to Edit Mode to replace", foreground="#d9534f")
+            self.lbl_replace_hint.configure(text="Switch to Edit Mode to replace", foreground=theme.COLOR_ERROR_FG)
         else:
             self.replace_entry.configure(state=tk.NORMAL)
             self.chk_allow_header.configure(state=tk.NORMAL)
@@ -823,7 +961,7 @@ class TranscriptEditorDialog(tk.Toplevel):
             self.btn_replace.configure(state=state)
             self.btn_replace_all.configure(state=state)
             if not has_query:
-                self.lbl_replace_hint.configure(text="", foreground="#555")
+                self.lbl_replace_hint.configure(text="", foreground=theme.COLOR_TEXT_SECONDARY)
 
     def _open_find_bar(self):
         selected_text = ""
@@ -992,7 +1130,7 @@ class TranscriptEditorDialog(tk.Toplevel):
         if not self._matches or self._current_match_idx < 0 or self._current_match_idx >= len(self._matches):
             self._find_match(forward=True, is_nav=False)
             if not self._matches:
-                self.lbl_replace_hint.configure(text="No match to replace.", foreground="#d9534f")
+                self.lbl_replace_hint.configure(text="No match to replace.", foreground=theme.COLOR_ERROR_FG)
                 return
 
         target_start, target_end = self._matches[self._current_match_idx]
@@ -1001,7 +1139,7 @@ class TranscriptEditorDialog(tk.Toplevel):
         protected_spans = self._get_protected_spans()
         if self._is_match_protected(target_start, target_end, protected_spans):
             self.lbl_replace_hint.configure(
-                text="Skipped: match is in protected header/timestamp area.", foreground="#e67e00"
+                text="Skipped: match is in protected header/timestamp area.", foreground=theme.COLOR_WARNING_FG
             )
             self._find_next()
             return
@@ -1014,7 +1152,7 @@ class TranscriptEditorDialog(tk.Toplevel):
             self.txt_widget.insert(target_start, replacement)
 
         self._set_dirty(True)
-        self.lbl_replace_hint.configure(text="Replaced 1 occurrence.", foreground="#28a745")
+        self.lbl_replace_hint.configure(text="Replaced 1 occurrence.", foreground=theme.COLOR_SUCCESS_FG)
 
         # Refresh matches and advance
         self._find_match(forward=True, is_nav=True)
@@ -1091,7 +1229,7 @@ class TranscriptEditorDialog(tk.Toplevel):
         res_msg = f"Replaced {count} occurrence{'s' if count != 1 else ''}."
         if skipped_count > 0:
             res_msg += f" ({skipped_count} protected occurrence{'s' if skipped_count != 1 else ''} skipped)"
-        self.lbl_replace_hint.configure(text=res_msg, foreground="#28a745")
+        self.lbl_replace_hint.configure(text=res_msg, foreground=theme.COLOR_SUCCESS_FG)
         messagebox.showinfo("Replace All Complete", res_msg, parent=self)
 
     def _find_match(self, forward: bool = True, is_nav: bool = False):
@@ -1314,10 +1452,12 @@ class TranscriptEditorDialog(tk.Toplevel):
         )
         lbl_conflict_msg.pack(anchor=tk.W, fill=tk.BOTH, expand=True, padx=14, pady=4)
 
-        def _on_conflict_cfg(e):
-            if e.widget == dialog and lbl_conflict_msg.winfo_exists():
-                lbl_conflict_msg.configure(wraplength=max(200, e.width - 28))
-        dialog.bind("<Configure>", _on_conflict_cfg)
+        theme.bind_debounced_width_configure(
+            dialog,
+            lambda w: lbl_conflict_msg.configure(wraplength=max(200, w - 28))
+            if lbl_conflict_msg.winfo_exists()
+            else None,
+        )
 
         self.wait_window(dialog)
         return choice.get()
@@ -1752,19 +1892,21 @@ class ReTranscribeDialog(tk.Toplevel):
         clips: List[Dict[str, Any]],
         on_start_callback: Callable[..., None],
         event_root: str = "",
+        vault: Optional[VoiceVault] = None,
     ):
         super().__init__(parent)
         self.title("Re-transcribe with Model Choice")
         theme.style_toplevel(self)
         theme.center_dialog(self, parent, width=720, height=640)
         self.minsize(680, 560)
-        self.resizable(True, True)
         self.transient(parent.winfo_toplevel())
+        theme.enable_window_buttons(self, maximize=True, minimize=False)
         self.grab_set()
 
         self.clips = clips
         self.on_start_callback = on_start_callback
         self.event_root = event_root
+        self.vault = vault
 
         total_dur = sum(c.get("duration", 0.0) for c in clips)
         self.total_dur_sec = total_dur
@@ -1773,8 +1915,10 @@ class ReTranscribeDialog(tk.Toplevel):
         self.model_var = tk.StringVar(value="whisper-medium")
         self.rate_warn_var = tk.StringVar(value="")
         self.est_info_var = tk.StringVar(value="")
-        self.progress_msg_var = tk.StringVar(value="")
+        self.progress_msg_var = tk.StringVar(value="Ready to re-transcribe.")
         self.is_transcribing = False
+        self._worker_queue: queue.Queue = queue.Queue()
+        self._worker_poll_id: Optional[str] = None
 
         self._mode_cards: Dict[str, ModeCard] = {}
         self._model_cards: Dict[str, ModelCard] = {}
@@ -1802,8 +1946,9 @@ class ReTranscribeDialog(tk.Toplevel):
         self.est_bar = theme.MessageBar(self.footer_frame, textvariable=self.est_info_var, kind="info")
         self.est_bar.pack(fill=tk.X, pady=(0, 8))
 
-        # Live Progress Area (hidden until transcribing)
+        # Live Progress Area (permanently reserved to eliminate layout jump)
         self.progress_frame = tk.Frame(self.footer_frame, bg=theme.COLOR_CARD_BG)
+        self.progress_frame.pack(fill=tk.X, pady=(4, 6))
         self.lbl_progress = tk.Label(
             self.progress_frame,
             textvariable=self.progress_msg_var,
@@ -1812,7 +1957,7 @@ class ReTranscribeDialog(tk.Toplevel):
             fg=theme.COLOR_PRIMARY_BTN,
         )
         self.lbl_progress.pack(anchor=tk.W, pady=(0, 4))
-        self.progress_bar = ttk.Progressbar(self.progress_frame, mode="determinate")
+        self.progress_bar = ttk.Progressbar(self.progress_frame, mode="determinate", value=0.0)
         self.progress_bar.pack(fill=tk.X)
 
         # Action Buttons row
@@ -1837,23 +1982,41 @@ class ReTranscribeDialog(tk.Toplevel):
         self.vscroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.canvas.yview)
         self.inner = ttk.Frame(self.canvas, padding=16)
 
-        self.inner.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
-        )
+        self._last_rt_scrollregion = None
+        self._rt_sr_after_id = None
+
+        def _apply_rt_scrollregion():
+            self._rt_sr_after_id = None
+            try:
+                if not self.winfo_exists():
+                    return
+                sr = self.canvas.bbox("all")
+                if sr and sr != self._last_rt_scrollregion:
+                    self._last_rt_scrollregion = sr
+                    self.canvas.configure(scrollregion=sr)
+            except Exception:
+                pass
+
+        def _on_rt_inner_cfg(_e):
+            if self._rt_sr_after_id is not None:
+                return
+            try:
+                self._rt_sr_after_id = self.after(20, _apply_rt_scrollregion)
+            except Exception:
+                _apply_rt_scrollregion()
+
+        self.inner.bind("<Configure>", _on_rt_inner_cfg)
         self.canvas_win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.configure(yscrollcommand=self.vscroll.set)
 
         self._last_dialog_width = -1
-        def _on_dlg_configure(e):
-            if e.widget != self:
-                return
-            new_w = max(400, e.width - 24)
-            if abs(new_w - self._last_dialog_width) > 1:
-                self._last_dialog_width = new_w
-                self.canvas.itemconfig(self.canvas_win, width=new_w)
-
-        self.bind("<Configure>", _on_dlg_configure)
+        theme.bind_debounced_width_configure(
+            self,
+            lambda w: self.canvas.itemconfig(self.canvas_win, width=max(400, w - 24))
+            if self.canvas.winfo_exists()
+            else None,
+            delay_ms=45,
+        )
 
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.vscroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -2131,6 +2294,16 @@ class ReTranscribeDialog(tk.Toplevel):
             self.btn_start.configure(state=tk.NORMAL)
 
     def _on_start_clicked(self):
+        if self.vault is not None and not self.vault.is_unlocked():
+            ok, cancel_msg = ensure_vault_unlocked_for_transcription(
+                self,
+                self.vault,
+                action="re-transcription",
+            )
+            if not ok:
+                messagebox.showinfo("Re-transcription Not Started", cancel_msg, parent=self)
+                return
+
         mode = self.mode_var.get()
         model_id = self.model_var.get()
         m_info = model_registry.get_model(model_id)
@@ -2140,7 +2313,6 @@ class ReTranscribeDialog(tk.Toplevel):
         self.is_transcribing = True
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_cancel.configure(state=tk.DISABLED)
-        self.progress_frame.pack(fill=tk.X, pady=(4, 6), before=self.btn_box)
         self.progress_msg_var.set("Preparing audio...")
         self.progress_bar.configure(value=5.0)
 
@@ -2160,26 +2332,53 @@ class ReTranscribeDialog(tk.Toplevel):
 
         _update_timer()
 
+        self._worker_queue = queue.Queue()
+
+        def _poll_queue():
+            if not self.winfo_exists():
+                return
+            try:
+                while True:
+                    kind, payload = self._worker_queue.get_nowait()
+                    if kind == "progress":
+                        self._on_worker_progress(payload)
+                    elif kind == "finished":
+                        results_out, m_val, mod_val = payload
+                        self._on_transcription_finished(results_out, m_val, mod_val)
+                        return
+                    elif kind == "error":
+                        self._on_transcription_failed(payload)
+                        return
+            except queue.Empty:
+                pass
+            if self.is_transcribing:
+                self._worker_poll_id = self.after(40, _poll_queue)
+
+        self._worker_poll_id = self.after(40, _poll_queue)
+
         def _worker():
+            if self.vault is not None:
+                self.vault.begin_run()
             try:
                 results = []
                 for c in self.clips:
                     def _prog(ev):
-                        try:
-                            self.after(0, lambda e=ev: self._on_worker_progress(e))
-                        except Exception:
-                            pass
+                        self._worker_queue.put(("progress", ev))
                     res = run_comparison.execute_clip_retranscription(
                         event_root=self.event_root,
                         clip_dict=c,
                         model_id=model_id,
                         mode=mode,
                         progress_callback=_prog,
+                        vault=self.vault,
                     )
                     results.append(res)
-                self.after(0, lambda: self._on_transcription_finished(results, mode, model_id))
+                self._worker_queue.put(("finished", (results, mode, model_id)))
             except Exception as e:
-                self.after(0, lambda exc=e: self._on_transcription_failed(exc))
+                self._worker_queue.put(("error", e))
+            finally:
+                if self.vault is not None:
+                    self.vault.end_run()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2199,7 +2398,8 @@ class ReTranscribeDialog(tk.Toplevel):
         self.is_transcribing = False
         self.btn_start.configure(state=tk.NORMAL, text="Start Re-transcribe")
         self.btn_cancel.configure(state=tk.NORMAL)
-        self.progress_frame.pack_forget()
+        self.progress_msg_var.set("Ready to re-transcribe.")
+        self.progress_bar.configure(value=0.0)
         messagebox.showerror(
             "Re-transcription Error",
             f"An error occurred during re-transcription:\n\n{exc}",
@@ -2218,8 +2418,9 @@ class Stage3Tab(ScrollableTab):
         super().__init__(parent)
         self.ctx = ctx
         self.status_callback = status_callback or (lambda msg: None)
+        self._owns_vault = vault is None
         self.vault = vault or VoiceVault()
-        self.transcription_mgr = TranscriptionManager(python_executable=sys.executable)
+        self.transcription_mgr = TranscriptionManager(python_executable=sys.executable, vault=self.vault)
 
         self.manifest_data: dict = {}
         self.clips: list = []
@@ -2236,6 +2437,10 @@ class Stage3Tab(ScrollableTab):
 
         # Live Timer & Engine Tracking (Part 1)
         self._ui_timer_id: Optional[str] = None
+        self._worker_poll_id: Optional[str] = None
+        self._worker_queue: queue.Queue = queue.Queue()
+        self._cancel_requested: bool = False
+        self._pending_worker_preflight: Optional[Dict[str, Any]] = None
         self._run_start_monotonic: float = 0.0
         self._current_clip_start_monotonic: float = 0.0
         self._last_worker_event_monotonic: float = 0.0
@@ -2245,7 +2450,11 @@ class Stage3Tab(ScrollableTab):
         self._failover_active: bool = False
         self._failover_start_monotonic: float = 0.0
         self._current_intra_progress_pct: Optional[float] = None
-        self._current_substage: str = "Transcribing"
+        self._current_substage: str = "Idle"
+        self._current_clip_index: int = 0
+        self._total_clips_in_run: int = 0
+        self._current_chunk_index: int = 0
+        self._current_chunk_total: int = 0
         self._clips_in_current_run: List[Dict[str, Any]] = []
         self._completed_clips_in_run: List[Dict[str, Any]] = []
 
@@ -2263,8 +2472,12 @@ class Stage3Tab(ScrollableTab):
         self.timeout_base_var = tk.DoubleVar(value=15.0)
         self.timeout_factor_var = tk.DoubleVar(value=2.0)
 
+        self._ui_thread_id = threading.get_ident()
+        self._vault_state_dirty = False
+        self._vault_poll_id = None
         if self.vault:
             self.vault.add_listener(self._on_vault_state_changed)
+            self._vault_poll_id = self.after(300, self._poll_vault_state_dirty)
 
         theme.make_dpi_aware()
         self._build_ui()
@@ -2280,11 +2493,37 @@ class Stage3Tab(ScrollableTab):
         self._on_context_change()
 
     def _on_vault_state_changed(self) -> None:
-        """Invoked when the vault locks or unlocks; refreshes speaker names/aliases and gate UI."""
-        self._update_combine_and_approval_ui()
+        """Invoked when the vault locks or unlocks; marshals safely onto the Tk main thread."""
+        if threading.get_ident() != getattr(self, "_ui_thread_id", None):
+            self._vault_state_dirty = True
+            return
         try:
             if self.winfo_exists():
-                self.after_idle(self._refresh_status_column)
+                self.after_idle(self._handle_vault_state_changed_ui)
+        except Exception:
+            pass
+
+    def _poll_vault_state_dirty(self) -> None:
+        self._vault_poll_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        if self._vault_state_dirty:
+            self._vault_state_dirty = False
+            self._handle_vault_state_changed_ui()
+        try:
+            self._vault_poll_id = self.after(300, self._poll_vault_state_dirty)
+        except Exception:
+            self._vault_poll_id = None
+
+    def _handle_vault_state_changed_ui(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+            self._update_combine_and_approval_ui()
+            self._refresh_status_column(silent=True)
         except Exception:
             pass
 
@@ -2299,8 +2538,8 @@ class Stage3Tab(ScrollableTab):
         if self.vault and self.vault.is_unlocked():
             paths = self._paths()
             event_id = paths.get("event_id") if paths else ""
-            if not event_id and self.manifest_data:
-                event_id = self.manifest_data.get("event_id", "")
+            if not event_id:
+                event_id = get_manifest_event_id(self.manifest_data)
             if event_id:
                 try:
                     roster_mgr = EventRosterManager(self.vault)
@@ -2857,17 +3096,92 @@ class Stage3Tab(ScrollableTab):
         lower = ttk.LabelFrame(self.inner, text=" 3. Progress, Live Logs & Transcript Preview ", padding=10)
         lower.pack(fill=tk.X, padx=4, pady=(4, 4))
 
-        metrics_row = ttk.Frame(lower)
+        self.progress_panel = ttk.Frame(lower)
+        self.progress_panel.pack(fill=tk.X, pady=(0, 4))
+
+        stage_row = ttk.Frame(self.progress_panel)
+        stage_row.pack(fill=tk.X, pady=(0, 3))
+
+        self.stage3_stage_var = tk.StringVar(value="Idle — ready to transcribe")
+        self.stage3_stage_lbl = ttk.Label(
+            stage_row,
+            textvariable=self.stage3_stage_var,
+            font="SS_BodyBold",
+            foreground=theme.COLOR_INFO_FG,
+        )
+        self.stage3_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 8))
+
+        self.stage3_elapsed_var = tk.StringVar(value="Elapsed: 00:00:00")
+        self.stage3_elapsed_lbl = ttk.Label(
+            stage_row,
+            textvariable=self.stage3_elapsed_var,
+            font="SS_CaptionBold",
+            foreground=theme.COLOR_TEXT_SECONDARY,
+        )
+        self.stage3_elapsed_lbl.pack(side=tk.RIGHT, padx=(8, 4))
+
+        self.speed_lbl_var = tk.StringVar(value="Speed: --x real-time")
+        self.speed_lbl = ttk.Label(
+            stage_row,
+            textvariable=self.speed_lbl_var,
+            font="SS_CaptionBold",
+            foreground=theme.COLOR_INFO_FG,
+        )
+        self.speed_lbl.pack(side=tk.RIGHT, padx=(8, 4))
+
+        metrics_row = ttk.Frame(self.progress_panel)
         metrics_row.pack(fill=tk.X, pady=2)
+
+        ttk.Label(
+            metrics_row,
+            text="Clips:",
+            font="SS_CaptionBold",
+            foreground=theme.COLOR_TEXT_SECONDARY,
+            width=8,
+            anchor=tk.W,
+        ).pack(side=tk.LEFT, padx=(4, 2))
 
         self.prog_bar = ttk.Progressbar(metrics_row, orient=tk.HORIZONTAL, mode="determinate")
         self.prog_bar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
 
-        self.speed_lbl_var = tk.StringVar(value="Speed: --x real-time")
-        self.speed_lbl = ttk.Label(
-            metrics_row, textvariable=self.speed_lbl_var, font=("Segoe UI", 9, "bold"), foreground=theme.COLOR_INFO_FG
+        self.clip_pct_var = tk.StringVar(value="0/0")
+        self.clip_pct_lbl = ttk.Label(
+            metrics_row,
+            textvariable=self.clip_pct_var,
+            font="SS_Caption",
+            foreground=theme.COLOR_TEXT_SECONDARY,
+            width=12,
+            anchor=tk.E,
         )
-        self.speed_lbl.pack(side=tk.RIGHT, padx=5)
+        self.clip_pct_lbl.pack(side=tk.RIGHT, padx=4)
+
+        chunk_row = ttk.Frame(self.progress_panel)
+        chunk_row.pack(fill=tk.X, pady=2)
+
+        ttk.Label(
+            chunk_row,
+            text="Step:",
+            font="SS_CaptionBold",
+            foreground=theme.COLOR_TEXT_SECONDARY,
+            width=8,
+            anchor=tk.W,
+        ).pack(side=tk.LEFT, padx=(4, 2))
+
+        self.chunk_prog_bar = ttk.Progressbar(
+            chunk_row, orient=tk.HORIZONTAL, mode="determinate", maximum=100.0, value=0.0
+        )
+        self.chunk_prog_bar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+
+        self.chunk_pct_var = tk.StringVar(value="—")
+        self.chunk_pct_lbl = ttk.Label(
+            chunk_row,
+            textvariable=self.chunk_pct_var,
+            font="SS_Caption",
+            foreground=theme.COLOR_TEXT_SECONDARY,
+            width=12,
+            anchor=tk.E,
+        )
+        self.chunk_pct_lbl.pack(side=tk.RIGHT, padx=4)
 
         self.log_text = scrolledtext.ScrolledText(
             lower,
@@ -2949,7 +3263,46 @@ class Stage3Tab(ScrollableTab):
 
         threading.Thread(target=run_test, daemon=True).start()
 
+    def _ensure_vault_unlocked_for_transcription(
+        self,
+        action: str = "transcription",
+        notify: Optional[Callable[[str, str], None]] = None,
+    ) -> bool:
+        """
+        Single UI gate ensuring Voice Vault is unlocked before launching any transcription.
+        Never starts transcription if cancelled and shows a non-error cancellation message.
+        """
+        if not self.vault:
+            return True
+
+        ok, cancel_msg = ensure_vault_unlocked_for_transcription(
+            self.winfo_toplevel(),
+            self.vault,
+            action=action,
+        )
+        if hasattr(self, "vault_chip"):
+            try:
+                self.vault_chip.refresh()
+            except Exception:
+                pass
+        if ok:
+            return True
+
+        self._log(f"[VAULT] {cancel_msg}")
+        try:
+            self.status_callback(cancel_msg)
+        except Exception:
+            pass
+        if notify is not None:
+            notify("Transcription Not Started", cancel_msg)
+        else:
+            messagebox.showinfo("Transcription Not Started", cancel_msg, parent=self)
+        return False
+
     def _test_transcription_clicked(self):
+        if not self._ensure_vault_unlocked_for_transcription(action="cloud test transcription"):
+            return
+
         key = self.api_key_var.get().strip() or _cloud_engine.get_nvidia_api_key()
         prof_id = self.profile_var.get().split(" — ")[0].strip()
         profile = _cloud_engine.get_profile_by_id(prof_id)
@@ -2962,7 +3315,14 @@ class Stage3Tab(ScrollableTab):
         self.test_conn_status_var.set("Testing 5s...")
 
         def run_preflight():
-            res = _cloud_engine.run_test_transcription(profile, api_key=key)
+            if self.vault:
+                self.vault.begin_run()
+            try:
+                res = _cloud_engine.run_test_transcription(profile, api_key=key, vault=self.vault)
+            finally:
+                if self.vault:
+                    self.vault.end_run()
+
             def on_done():
                 if res.success:
                     self.chip_nv_status.configure(bg="#F0FDF4", fg="#14532D")
@@ -2980,9 +3340,10 @@ class Stage3Tab(ScrollableTab):
     def _show_test_transcription_dialog(self, res: _cloud_engine.PreflightTestResult, profile: _cloud_engine.ProviderProfile):
         dlg = tk.Toplevel(self)
         dlg.title("Cloud Test Transcription (Bundled 5s Sample)")
+        theme.style_toplevel(dlg)
         theme.center_dialog(dlg, self, width=640, height=420, min_width=540, min_height=340)
-        dlg.resizable(True, True)
         dlg.transient(self)
+        theme.enable_window_buttons(dlg, maximize=True, minimize=False)
         dlg.grab_set()
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         dlg.bind("<Return>", lambda _e: dlg.destroy())
@@ -2991,41 +3352,63 @@ class Stage3Tab(ScrollableTab):
         btn_row.pack(fill=tk.X, side=tk.BOTTOM)
         ttk.Button(btn_row, text="Close", command=dlg.destroy).pack(side=tk.RIGHT)
 
-        header = tk.Frame(dlg, bg="#0B2545", padx=14, pady=10)
+        header = tk.Frame(dlg, bg=theme.COLOR_HEADER_NAVY, padx=14, pady=10)
         header.pack(fill=tk.X)
         status_text = "PASS — Cloud Transcription Ready" if res.success else f"FAIL — {res.error_class}"
         status_color = "#4ADE80" if res.success else "#F87171"
-        lbl_status = tk.Label(header, text=status_text, font="SS_Heading", fg=status_color, bg="#0B2545", wraplength=600, justify=tk.LEFT)
+        lbl_status = tk.Label(header, text=status_text, font="SS_Section", fg=status_color, bg=theme.COLOR_HEADER_NAVY, wraplength=600, justify=tk.LEFT)
         lbl_status.pack(anchor=tk.W)
-        lbl_meta = tk.Label(header, text=f"Profile: {profile.name} | Total time: {res.total_duration_s:.2f}s (Bundled audio only)", font="SS_Caption", fg="#E2E8F0", bg="#0B2545", wraplength=600, justify=tk.LEFT)
+        lbl_meta = tk.Label(header, text=f"Profile: {profile.name} | Total time: {res.total_duration_s:.2f}s (Bundled audio only)", font="SS_Caption", fg=theme.COLOR_SUBTITLE, bg=theme.COLOR_HEADER_NAVY, wraplength=600, justify=tk.LEFT)
         lbl_meta.pack(anchor=tk.W)
 
         body = ttk.Frame(dlg, padding=12)
         body.pack(fill=tk.BOTH, expand=True)
 
         stage_labels = []
+        stage_badges = []
         for stg in res.stages:
             stg_frame = ttk.Frame(body)
             stg_frame.pack(fill=tk.X, pady=4)
-            badge_bg = "#DCFCE7" if stg.status == "PASS" else "#FEE2E2"
-            badge_fg = "#15803D" if stg.status == "PASS" else "#B91C1C"
-            tk.Label(stg_frame, text=stg.status, font="SS_CaptionBold", bg=badge_bg, fg=badge_fg, padx=6, pady=1, relief="solid", borderwidth=1).pack(side=tk.LEFT)
+            msg_key = "success" if stg.status == "PASS" else "error"
+            badge_theme = theme.MSG_THEMES.get(msg_key, theme.MSG_THEMES["info"])
+            b_lbl = tk.Label(
+                stg_frame,
+                text=stg.status,
+                font="SS_Caption",
+                bg=badge_theme["bg"],
+                fg=badge_theme["fg"],
+                padx=6,
+                pady=1,
+                relief="solid",
+                borderwidth=1,
+            )
+            b_lbl.pack(side=tk.LEFT)
+            stage_badges.append((b_lbl, msg_key))
             ttk.Label(stg_frame, text=f" {stg.stage_name} ({stg.duration_s:.3f}s):", font="SS_BodyBold").pack(side=tk.LEFT, padx=4)
             s_lbl = ttk.Label(stg_frame, text=stg.message, font="SS_Body", wraplength=380, justify=tk.LEFT)
             s_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
             stage_labels.append(s_lbl)
 
-        def _on_dlg_cfg(e):
-            if e.widget == dlg:
-                avail = max(200, e.width - 40)
-                if lbl_status.winfo_exists():
-                    lbl_status.configure(wraplength=avail)
-                if lbl_meta.winfo_exists():
-                    lbl_meta.configure(wraplength=avail)
-                for sl in stage_labels:
-                    if sl.winfo_exists():
-                        sl.configure(wraplength=max(150, e.width - 240))
-        dlg.bind("<Configure>", _on_dlg_cfg)
+        def _refresh_test_dlg():
+            theme.style_toplevel(dlg)
+            theme.enable_window_buttons(dlg, maximize=True, minimize=False)
+            header.configure(bg=theme.COLOR_HEADER_NAVY)
+            lbl_status.configure(bg=theme.COLOR_HEADER_NAVY)
+            lbl_meta.configure(fg=theme.COLOR_SUBTITLE, bg=theme.COLOR_HEADER_NAVY)
+            for b_lbl, mk in stage_badges:
+                bt = theme.MSG_THEMES.get(mk, theme.MSG_THEMES["info"])
+                b_lbl.configure(bg=bt["bg"], fg=bt["fg"])
+
+        theme.register_theme_dialog(dlg, _refresh_test_dlg)
+
+        theme.bind_debounced_width_configure(
+            dlg,
+            lambda w: [
+                lbl_status.configure(wraplength=max(200, w - 40)) if lbl_status.winfo_exists() else None,
+                lbl_meta.configure(wraplength=max(200, w - 40)) if lbl_meta.winfo_exists() else None,
+                [sl.configure(wraplength=max(150, w - 240)) for sl in stage_labels if sl.winfo_exists()],
+            ],
+        )
 
     def show_toast(self, message: str, duration_ms: int = 5000):
         """Display non-blocking toast notification."""
@@ -3061,9 +3444,10 @@ class Stage3Tab(ScrollableTab):
         self.test_conn_status_var.set("")
         dlg = tk.Toplevel(self)
         dlg.title("NVIDIA Hosted Speech Models")
+        theme.style_toplevel(dlg)
         theme.center_dialog(dlg, self, width=680, height=520, min_width=560, min_height=380)
-        dlg.resizable(True, True)
         dlg.transient(self)
+        theme.enable_window_buttons(dlg, maximize=True, minimize=False)
         dlg.grab_set()
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         dlg.bind("<Return>", lambda _e: dlg.destroy())
@@ -3081,33 +3465,39 @@ class Stage3Tab(ScrollableTab):
             lbl_title = ttk.Label(
                 header_frame,
                 text="★ Nemotron 3.5 Transcribe is AVAILABLE on build.nvidia.com!",
-                font=("Segoe UI", 10, "bold"),
-                foreground="#28a745",
+                font="SS_BodyBold",
+                foreground=theme.COLOR_SUCCESS_FG,
                 wraplength=620,
             )
         else:
             lbl_title = ttk.Label(
                 header_frame,
                 text="Nemotron 3.5 Transcribe is not yet hosted on build.nvidia.com.",
-                font=("Segoe UI", 10, "bold"),
-                foreground="#d9534f",
+                font="SS_BodyBold",
+                foreground=theme.COLOR_ERROR_FG,
                 wraplength=620,
             )
         lbl_title.pack(anchor=tk.W)
 
-        def _on_models_cfg(e):
-            if e.widget == dlg and lbl_title.winfo_exists():
-                lbl_title.configure(wraplength=max(200, e.width - 40))
-        dlg.bind("<Configure>", _on_models_cfg)
+        theme.bind_debounced_width_configure(
+            dlg,
+            lambda w: lbl_title.configure(wraplength=max(200, w - 40)) if lbl_title.winfo_exists() else None,
+        )
 
         ttk.Label(
             header_frame,
             text=f"Queried NVCF functions catalog ({len(models)} speech models found):",
-            font=("Segoe UI", 9),
+            font="SS_Caption",
         ).pack(anchor=tk.W, pady=(4, 0))
 
-        txt = scrolledtext.ScrolledText(dlg, font=("Consolas", 9), wrap=tk.WORD)
-        txt.pack(fill=tk.BOTH, expand=True, padx=14, pady=8)
+        txt_frame = ttk.Frame(dlg)
+        txt_frame.pack(fill=tk.BOTH, expand=True, padx=14, pady=8)
+        vbar = ttk.Scrollbar(txt_frame, orient=tk.VERTICAL)
+        txt = tk.Text(txt_frame, font="SS_Code", wrap=tk.WORD, yscrollcommand=vbar.set)
+        vbar.configure(command=txt.yview)
+        txt.vbar = vbar
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         for m in models:
             badge = "[NEMOTRON TRANSCRIBE] " if m.get("is_nemotron_transcribe") else ""
@@ -3118,6 +3508,17 @@ class Stage3Tab(ScrollableTab):
                 txt.insert(tk.END, f"  Status: {m.get('status')}\n")
             txt.insert(tk.END, "-" * 50 + "\n")
         txt.configure(state="disabled")
+        theme.style_code_panel(txt, readonly=True)
+
+        def _refresh_models_dlg():
+            theme.style_toplevel(dlg)
+            theme.enable_window_buttons(dlg, maximize=True, minimize=False)
+            lbl_title.configure(
+                foreground=theme.COLOR_SUCCESS_FG if has_nemotron else theme.COLOR_ERROR_FG
+            )
+            theme.style_code_panel(txt, readonly=True)
+
+        theme.register_theme_dialog(dlg, _refresh_models_dlg)
 
     # ------------------------------------------------------------------
     # Path helpers
@@ -3211,11 +3612,10 @@ class Stage3Tab(ScrollableTab):
         """Open dialog to edit domain glossary / initial prompt."""
         d = tk.Toplevel(self)
         d.title("Domain Glossary & Technical Terms")
-        theme.center_dialog(d, self, width=480, height=280, min_width=400, min_height=200)
-        d.configure(bg=theme.COLOR_APP_BG)
+        theme.style_toplevel(d)
         d.transient(self)
+        theme.enable_window_buttons(d, maximize=True, minimize=False)
         d.grab_set()
-        d.resizable(True, True)
         d.bind("<Escape>", lambda _e: d.destroy())
 
         f = tk.Frame(d, bg=theme.COLOR_CARD_BG, padx=16, pady=12, highlightbackground=theme.COLOR_BORDER, highlightthickness=1)
@@ -3234,8 +3634,15 @@ class Stage3Tab(ScrollableTab):
         ttk.Button(btn_box, text="Cancel", command=d.destroy).pack(side=tk.LEFT)
         ttk.Button(btn_box, text="Save Glossary", style="Primary.TButton", command=save_and_close).pack(side=tk.RIGHT)
 
-        tk.Label(f, text="Domain Glossary / Initial Prompt", font="SS_Section", bg=theme.COLOR_CARD_BG, fg=theme.COLOR_HEADER_NAVY).pack(anchor=tk.W)
-        tk.Label(
+        lbl_g_title = tk.Label(
+            f,
+            text="Domain Glossary / Initial Prompt",
+            font="SS_Section",
+            bg=theme.COLOR_CARD_BG,
+            fg=theme.COLOR_TITLE_WHITE if theme.get_effective_theme() == "dark" else theme.COLOR_HEADER_NAVY,
+        )
+        lbl_g_title.pack(anchor=tk.W)
+        lbl_g_desc = tk.Label(
             f,
             text="Provide technical keywords, speaker names, and acronyms to prime transcription accuracy.",
             font="SS_Caption",
@@ -3243,11 +3650,41 @@ class Stage3Tab(ScrollableTab):
             fg=theme.COLOR_TEXT_SECONDARY,
             wraplength=420,
             justify=tk.LEFT,
-        ).pack(anchor=tk.W, pady=(2, 8))
+        )
+        lbl_g_desc.pack(anchor=tk.W, pady=(2, 8))
 
-        txt = tk.Text(f, height=5, font="SS_Code", wrap=tk.WORD, bg=theme.COLOR_ROW_ODD, fg=theme.COLOR_TEXT_PRIMARY)
-        txt.pack(fill=tk.BOTH, expand=True)
+        txt_wrap = ttk.Frame(f)
+        txt_wrap.pack(fill=tk.BOTH, expand=True)
+        txt_vscroll = ttk.Scrollbar(txt_wrap, orient=tk.VERTICAL)
+        txt = tk.Text(txt_wrap, height=5, font="SS_Code", wrap=tk.WORD, yscrollcommand=txt_vscroll.set)
+        txt_vscroll.configure(command=txt.yview)
+        txt.vbar = txt_vscroll
+        txt_vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         txt.insert("1.0", self.ctx.glossary_var.get())
+        theme.style_code_panel(txt, readonly=False)
+
+        def _refresh_glossary_dlg():
+            theme.style_toplevel(d)
+            theme.enable_window_buttons(d, maximize=True, minimize=False)
+            f.configure(bg=theme.COLOR_CARD_BG, highlightbackground=theme.COLOR_BORDER)
+            lbl_g_title.configure(
+                bg=theme.COLOR_CARD_BG,
+                fg=theme.COLOR_TITLE_WHITE if theme.get_effective_theme() == "dark" else theme.COLOR_HEADER_NAVY,
+            )
+            lbl_g_desc.configure(bg=theme.COLOR_CARD_BG, fg=theme.COLOR_TEXT_SECONDARY)
+            theme.style_code_panel(txt, readonly=False)
+
+        theme.bind_debounced_width_configure(
+            d,
+            lambda w: [
+                lbl.configure(wraplength=max(240, w - 72))
+                for lbl in (lbl_g_title, lbl_g_desc)
+                if lbl.winfo_exists()
+            ],
+        )
+        theme.register_theme_dialog(d, _refresh_glossary_dlg)
+        theme.center_dialog(d, self, width=520, height=320, min_width=440, min_height=240)
 
     def _toggle_show_hf_token(self):
         current = self.hf_token_entry.cget("show")
@@ -3343,7 +3780,7 @@ class Stage3Tab(ScrollableTab):
     # Bug 2: per-clip status helpers
     # ------------------------------------------------------------------
 
-    def _refresh_status_column(self):
+    def _refresh_status_column(self, silent: bool = False):
         """Recompute disk-based status and approval for every row in the clip list."""
         paths = self._paths()
         if not paths or not self.clips:
@@ -3359,17 +3796,18 @@ class Stage3Tab(ScrollableTab):
         revoked = validate_and_reconcile_approvals(state_path, transcripts_dir, all_stems, test_dir=paths.get("test"))
         if revoked:
             self._log(f"[APPROVAL] Approval cleared for {len(revoked)} clip(s) whose transcript file changed on disk: {', '.join(revoked)}")
-            try:
-                messagebox.showwarning(
-                    "Approval Cleared",
-                    f"The transcript file on disk changed for {len(revoked)} clip(s);\n"
-                    f"their approval was automatically cleared:\n\n"
-                    + "\n".join(f"• {s}.txt" for s in revoked[:8])
-                    + ("\n..." if len(revoked) > 8 else "")
-                    + "\n\nPlease review and re-approve.",
-                )
-            except Exception:
-                pass
+            if not silent:
+                try:
+                    messagebox.showwarning(
+                        "Approval Cleared",
+                        f"The transcript file on disk changed for {len(revoked)} clip(s);\n"
+                        f"their approval was automatically cleared:\n\n"
+                        + "\n".join(f"• {s}.txt" for s in revoked[:8])
+                        + ("\n..." if len(revoked) > 8 else "")
+                        + "\n\nPlease review and re-approve.",
+                    )
+                except Exception:
+                    pass
 
         for idx, c in enumerate(self.clips, 1):
             iid = str(idx)
@@ -3710,17 +4148,39 @@ class Stage3Tab(ScrollableTab):
     # Locked Totals Row (Task C)
     # ------------------------------------------------------------------
 
-    def _on_table_configure(self, _event=None):
-        """Debounced table resize handler to recompute column widths and sync totals."""
+    def _on_table_configure(self, event=None):
+        """Debounced table resize handler to recompute column widths only when width changes."""
+        if event is not None:
+            w = int(getattr(event, "width", 0) or 0)
+            last_w = getattr(self, "_last_table_cfg_w", -1)
+            if w > 1 and abs(w - last_w) <= 2:
+                return
+            self._last_table_cfg_w = w
         if hasattr(self, "_resize_after_id") and self._resize_after_id:
             try:
                 self.after_cancel(self._resize_after_id)
             except Exception:
                 pass
-        self._resize_after_id = self.after(35, self._recompute_column_widths)
+        self._resize_after_id = self.after(140, self._recompute_column_widths)
 
     def destroy(self):
-        """Clean up pending timer callbacks before destruction."""
+        """Clean up pending timer callbacks and vault listeners before destruction."""
+        if getattr(self, "_vault_poll_id", None):
+            try:
+                self.after_cancel(self._vault_poll_id)
+            except Exception:
+                pass
+            self._vault_poll_id = None
+        if getattr(self, "vault", None) is not None:
+            try:
+                self.vault.remove_listener(self._on_vault_state_changed)
+            except Exception:
+                pass
+            if getattr(self, "_owns_vault", False):
+                try:
+                    self.vault.close()
+                except Exception:
+                    pass
         if hasattr(self, "_resize_after_id") and self._resize_after_id:
             try:
                 self.after_cancel(self._resize_after_id)
@@ -3805,6 +4265,8 @@ class Stage3Tab(ScrollableTab):
             theme.style_code_panel(self.txt_comp_run1)
         if hasattr(self, "txt_comp_run2"):
             theme.style_code_panel(self.txt_comp_run2)
+        if self._active_viewer and self._active_viewer.winfo_exists():
+            self._active_viewer.refresh_theme()
 
     def _recompute_column_widths(self, viewport_width: Optional[int] = None):
         """
@@ -3973,7 +4435,11 @@ class Stage3Tab(ScrollableTab):
         computed["clip"] += diff
 
         for c in cols:
-            self.clip_tree.column(c, width=computed[c], minwidth=eff_min_widths.get(c, 30), stretch=False)
+            eff_min = eff_min_widths.get(c, 30)
+            cur_w = self.clip_tree.column(c, "width")
+            cur_min = self.clip_tree.column(c, "minwidth")
+            if cur_w != computed[c] or cur_min != eff_min:
+                self.clip_tree.column(c, width=computed[c], minwidth=eff_min, stretch=False)
 
         self._col_widths_before_drag = {c: computed[c] for c in cols}
         self._sync_totals_columns()
@@ -3985,10 +4451,12 @@ class Stage3Tab(ScrollableTab):
         cols = self.clip_tree["columns"]
         for c in cols:
             w = self.clip_tree.column(c, "width")
-            self.totals_tree.column(c, width=w)
+            if self.totals_tree.column(c, "width") != w:
+                self.totals_tree.column(c, width=w)
         if hasattr(self, "tree_scroll_y") and hasattr(self, "totals_spacer"):
             sw = self.tree_scroll_y.winfo_width()
-            if sw > 1:
+            if sw > 1 and getattr(self, "_last_totals_spacer_w", -1) != sw:
+                self._last_totals_spacer_w = sw
                 self.totals_spacer.configure(width=sw)
 
     def _update_totals_row(self):
@@ -4252,11 +4720,79 @@ class Stage3Tab(ScrollableTab):
                 if (now - self._last_manual_scroll_time) > 10.0:
                     self.clip_tree.see(iid)
 
+        # Update elapsed time & permanent progress bar labels cleanly in place
+        if self._run_start_monotonic > 0.0:
+            self.stage3_elapsed_var.set(
+                f"Elapsed: {format_duration_hhmmss(max(0.0, now - self._run_start_monotonic))}"
+            )
+            self._refresh_stage3_progress_labels()
+
         # Update totals row
         self._update_totals_row()
 
         # Schedule next tick (~2 Hz)
         self._schedule_ui_tick()
+
+    def _set_chunk_bar_mode(self, percent: Optional[float]) -> None:
+        """Switch Section 3 step progress bar cleanly between determinate and indeterminate."""
+        try:
+            if percent is None:
+                if str(self.chunk_prog_bar.cget("mode")) != "indeterminate":
+                    self.chunk_prog_bar.configure(mode="indeterminate", maximum=100.0)
+                    self.chunk_prog_bar.start(15)
+            else:
+                try:
+                    self.chunk_prog_bar.stop()
+                except Exception:
+                    pass
+                val = max(0.0, min(100.0, float(percent)))
+                self.chunk_prog_bar.configure(mode="determinate", maximum=100.0, value=val)
+        except Exception:
+            pass
+
+    def _stop_chunk_bar(self, final_value: float = 0.0) -> None:
+        try:
+            self.chunk_prog_bar.stop()
+        except Exception:
+            pass
+        try:
+            self.chunk_prog_bar.configure(mode="determinate", maximum=100.0, value=final_value)
+        except Exception:
+            pass
+
+    def _refresh_stage3_progress_labels(self) -> None:
+        """Update stage/clip/chunk/elapsed labels in place with zero geometry changes."""
+        clip_idx = self._current_clip_index
+        total_clips = max(0, self._total_clips_in_run or len(self._clips_in_current_run))
+        chunk_idx = self._current_chunk_index
+        chunk_total = self._current_chunk_total
+        stage = self._current_substage or "Transcribing"
+
+        parts = []
+        if clip_idx > 0 and total_clips > 0:
+            clip_label = self._currently_transcribing_clip or f"Clip {clip_idx}"
+            parts.append(f"Clip {clip_idx}/{total_clips} ({clip_label})")
+        if chunk_total > 0 and chunk_idx > 0:
+            parts.append(f"Chunk {chunk_idx}/{chunk_total}")
+        parts.append(stage)
+        if self._current_intra_progress_pct is not None and self.is_running:
+            parts.append(f"{int(round(self._current_intra_progress_pct))}%")
+        self.stage3_stage_var.set(" · ".join(parts))
+
+        if total_clips > 0:
+            done_cnt = min(total_clips, len(self._completed_clips_in_run))
+            self.clip_pct_var.set(f"{done_cnt}/{total_clips}")
+
+        if self._current_intra_progress_pct is not None:
+            pct_i = int(round(self._current_intra_progress_pct))
+            if chunk_total > 0 and chunk_idx > 0:
+                self.chunk_pct_var.set(f"{pct_i}% ({chunk_idx}/{chunk_total})")
+            else:
+                self.chunk_pct_var.set(f"{pct_i}%")
+        elif chunk_total > 0 and chunk_idx > 0:
+            self.chunk_pct_var.set(f"Chunk {chunk_idx}/{chunk_total}")
+        else:
+            self.chunk_pct_var.set("Working…" if self.is_running else "—")
 
     def _get_engine_tooltip_details(self, clip_name: str, iid: str) -> Dict[str, str]:
         if self.is_running and self._currently_transcribing_clip == clip_name:
@@ -4299,7 +4835,7 @@ class Stage3Tab(ScrollableTab):
             self.winfo_toplevel().wait_window(dlg)
             self.vault_chip.refresh()
 
-        event_id = self.manifest_data.get("event_id", "")
+        event_id = get_manifest_event_id(self.manifest_data)
         event_root = paths["event_root"]
         transcripts_dir = paths.get("transcripts", os.path.join(event_root, "scribe", "transcripts"))
 
@@ -4725,10 +5261,12 @@ class Stage3Tab(ScrollableTab):
             )
             lbl_placeholder_msg.pack(padx=14, anchor=tk.W, fill=tk.BOTH, expand=True)
 
-            def _on_names_cfg(e):
-                if e.widget == win and lbl_placeholder_msg.winfo_exists():
-                    lbl_placeholder_msg.configure(wraplength=max(200, e.width - 28))
-            win.bind("<Configure>", _on_names_cfg)
+            theme.bind_debounced_width_configure(
+                win,
+                lambda w: lbl_placeholder_msg.configure(wraplength=max(200, w - 28))
+                if lbl_placeholder_msg.winfo_exists()
+                else None,
+            )
 
             self.wait_window(win)
             return result.get()
@@ -4755,10 +5293,10 @@ class Stage3Tab(ScrollableTab):
 
             dialog = tk.Toplevel(self)
             dialog.title("Rename Existing Transcripts")
-            theme.center_dialog(dialog, self, width=600, height=520, min_width=500, min_height=420)
+            theme.style_toplevel(dialog)
             dialog.transient(self)
+            theme.enable_window_buttons(dialog, maximize=True, minimize=False)
             dialog.grab_set()
-            dialog.resizable(True, True)
             dialog.bind("<Escape>", lambda _e: dialog.destroy())
 
         btn_row = ttk.Frame(dialog)
@@ -4773,7 +5311,7 @@ class Stage3Tab(ScrollableTab):
         btn_preview.pack(side=tk.RIGHT, padx=4)
 
         # ---- Session selector ----
-        ttk.Label(dialog, text="Session to rename:", font=("Segoe UI", 9, "bold")).pack(
+        ttk.Label(dialog, text="Session to rename:", font="SS_BodyBold").pack(
             anchor=tk.W, padx=12, pady=(12, 2)
         )
         session_labels = [f"Session {s['session_id']}: {s['speaker']}" for s in sessions]
@@ -4786,7 +5324,7 @@ class Stage3Tab(ScrollableTab):
             session_combo.current(0)
 
         # ---- New name ----
-        ttk.Label(dialog, text="New speaker name:", font=("Segoe UI", 9, "bold")).pack(
+        ttk.Label(dialog, text="New speaker name:", font="SS_BodyBold").pack(
             anchor=tk.W, padx=12, pady=(8, 2)
         )
         name_var = tk.StringVar()
@@ -4794,13 +5332,32 @@ class Stage3Tab(ScrollableTab):
         name_entry.pack(anchor=tk.W, padx=12, pady=2)
 
         # ---- Preview / result area ----
-        ttk.Label(dialog, text="Dry-run preview:", font=("Segoe UI", 9, "bold")).pack(
+        ttk.Label(dialog, text="Dry-run preview:", font="SS_BodyBold").pack(
             anchor=tk.W, padx=12, pady=(10, 2)
         )
-        preview_text = scrolledtext.ScrolledText(
-            dialog, height=12, font=("Consolas", 8), state="disabled", wrap=tk.WORD
+        preview_wrap = ttk.Frame(dialog)
+        preview_wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
+        preview_vscroll = ttk.Scrollbar(preview_wrap, orient=tk.VERTICAL)
+        preview_text = tk.Text(
+            preview_wrap,
+            height=12,
+            font="SS_Code",
+            state="disabled",
+            wrap=tk.WORD,
+            yscrollcommand=preview_vscroll.set,
         )
-        preview_text.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
+        preview_vscroll.configure(command=preview_text.yview)
+        preview_text.vbar = preview_vscroll
+        preview_vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        preview_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        theme.style_code_panel(preview_text, readonly=True)
+
+        def _refresh_rename_dlg():
+            theme.style_toplevel(dialog)
+            theme.enable_window_buttons(dialog, maximize=True, minimize=False)
+            theme.style_code_panel(preview_text, readonly=True)
+
+        theme.register_theme_dialog(dialog, _refresh_rename_dlg)
 
         def _set_preview(txt: str):
             preview_text.configure(state="normal")
@@ -4965,6 +5522,7 @@ class Stage3Tab(ScrollableTab):
 
         btn_preview.configure(command=do_preview)
         btn_apply.configure(command=do_apply)
+        theme.center_dialog(dialog, self, width=620, height=540, min_width=520, min_height=440)
         dialog.wait_window()
 
     def check_unsaved_changes(self) -> bool:
@@ -5173,6 +5731,9 @@ class Stage3Tab(ScrollableTab):
             messagebox.showinfo("Re-transcribe", "Select at least one clip.", parent=self)
             return
 
+        if not self._ensure_vault_unlocked_for_transcription(action="re-transcription"):
+            return
+
         paths = self._paths()
         ReTranscribeDialog(
             parent=self,
@@ -5181,6 +5742,7 @@ class Stage3Tab(ScrollableTab):
                 target_clips, mode, model_id, precomputed_results=res
             ),
             event_root=paths["event_root"],
+            vault=self.vault,
         )
 
     def _execute_retranscription(
@@ -5191,6 +5753,9 @@ class Stage3Tab(ScrollableTab):
         precomputed_results: Optional[List[Dict[str, Any]]] = None,
     ):
         """Execute re-transcription with the selected model and mode."""
+        if not self._ensure_vault_unlocked_for_transcription(action="re-transcription"):
+            return
+
         paths = self._paths()
         m_info = model_registry.get_model(model_id)
         model_name = m_info.name if m_info else model_id
@@ -5201,14 +5766,21 @@ class Stage3Tab(ScrollableTab):
         results = precomputed_results
         if results is None:
             results = []
-            for c in target_clips:
-                res = run_comparison.execute_clip_retranscription(
-                    event_root=paths["event_root"],
-                    clip_dict=c,
-                    model_id=model_id,
-                    mode=mode,
-                )
-                results.append(res)
+            if self.vault:
+                self.vault.begin_run()
+            try:
+                for c in target_clips:
+                    res = run_comparison.execute_clip_retranscription(
+                        event_root=paths["event_root"],
+                        clip_dict=c,
+                        model_id=model_id,
+                        mode=mode,
+                        vault=self.vault,
+                    )
+                    results.append(res)
+            finally:
+                if self.vault:
+                    self.vault.end_run()
 
         last_run_id = None
         for res in results:
@@ -5252,7 +5824,7 @@ class Stage3Tab(ScrollableTab):
         if self.vault and self.vault.is_unlocked():
             event_id = paths.get("event_id") if paths else ""
             if not event_id and self.manifest_data:
-                event_id = self.manifest_data.get("event_id", "")
+                event_id = get_manifest_event_id(self.manifest_data)
             if event_id:
                 try:
                     roster_mgr = EventRosterManager(self.vault)
@@ -5557,7 +6129,7 @@ class Stage3Tab(ScrollableTab):
             return
 
         # Late-bind personal names if vault is unlocked; else show aliases
-        event_id = self.manifest_data.get("event_id", "")
+        event_id = get_manifest_event_id(self.manifest_data)
         alias_to_name = None
         if self.vault.is_unlocked() and event_id:
             try:
@@ -5630,7 +6202,26 @@ class Stage3Tab(ScrollableTab):
 
         selected_ids = self.clip_tree.selection()
         if selected_ids:
-            test_clips = [self.clips[int(i) - 1] for i in selected_ids[:2]]
+            test_clips = []
+            seen_idxs = set()
+            for iid in selected_ids:
+                idx = None
+                if isinstance(iid, str) and iid.startswith("run_"):
+                    parts = iid.split("_")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        idx = int(parts[1]) - 1
+                else:
+                    try:
+                        idx = int(iid) - 1
+                    except (TypeError, ValueError):
+                        idx = None
+                if idx is not None and 0 <= idx < len(self.clips) and idx not in seen_idxs:
+                    seen_idxs.add(idx)
+                    test_clips.append(self.clips[idx])
+                    if len(test_clips) >= 2:
+                        break
+            if not test_clips:
+                test_clips = self.clips[:2]
         else:
             test_clips = self.clips[:2]
 
@@ -5654,11 +6245,10 @@ class Stage3Tab(ScrollableTab):
         if not self._require_valid_manifest():
             return
 
-        # Voice Vault is optional: if unlocked, names are resolved; otherwise aliases are used
-        if self.vault.is_unlocked():
-            self._log("[VAULT] Voice Vault is unlocked: speaker identification active.")
-        else:
-            self._log("[VAULT] Voice Vault is locked or uninitialized: transcription proceeding with aliases/speaker labels.")
+        if not self._ensure_vault_unlocked_for_transcription(action="full event transcription"):
+            return
+
+        self._log("[VAULT] Voice Vault is unlocked: speaker identification and alias resolution active.")
 
         paths = self._paths()
         if not TranscriptionManager.is_test_approved(paths["scribe"]):
@@ -5711,6 +6301,9 @@ class Stage3Tab(ScrollableTab):
         return " | ".join(parts)
 
     def _start_transcription_job(self, clips_to_run, output_dir, work_dir, log_dir, job_name, paths):
+        if not self._ensure_vault_unlocked_for_transcription(action=job_name or "transcription"):
+            return
+
         extra = validate_clips_for_event(
             [c for c in clips_to_run if c.get("name") not in self._force_clips or os.path.isfile(c.get("path", ""))],
             paths["event_root"]
@@ -5727,27 +6320,17 @@ class Stage3Tab(ScrollableTab):
         if not self._check_placeholder_names(clips_to_run):
             return
 
-        # Multi-speaker diarization preflight check (Task D)
+        # Multi-speaker diarization requirement (checked off UI thread inside _worker_thread)
         has_multi_speaker = any(
             c.get("speaker_mode") == "panel" or len(c.get("roster", [])) > 1
             for c in clips_to_run
         )
-        if has_multi_speaker:
-            hf_tok = self.hf_token_var.get().strip() or hf_preflight.get_hf_token()
-            is_ok, msg, details = hf_preflight.run_hf_preflight_check(hf_tok)
-            if not is_ok:
-                messagebox.showerror(
-                    "Multi-Speaker Diarization Blocked",
-                    f"Multi-speaker sessions require local Pyannote diarization.\n\n"
-                    f"{msg}\n\n"
-                    f"Please configure a valid Hugging Face token under 'Connections' and accept the gated model terms.",
-                    parent=self,
-                )
-                return
+        hf_tok = (self.hf_token_var.get().strip() or hf_preflight.get_hf_token()) if has_multi_speaker else ""
 
         # Preflight & Privacy check for Cloud engine
         selected_engine = self.engine_var.get()
         api_key = self.api_key_var.get().strip() or _cloud_engine.get_nvidia_api_key()
+        cloud_profile_for_preflight = None
 
         if selected_engine == "cloud":
             if not api_key:
@@ -5771,7 +6354,7 @@ class Stage3Tab(ScrollableTab):
                     return
                 self._privacy_confirmed = True
 
-            # Preflight check: ensure local Whisper fallback is ready
+            # Fast import check for local Whisper fallback readiness
             try:
                 import torch
                 import whisper
@@ -5786,25 +6369,13 @@ class Stage3Tab(ScrollableTab):
                 )
                 return
 
-            # Automatic cloud preflight check (cached 10 minutes)
             prof_id = self.profile_var.get().split(" — ")[0].strip()
-            profile = _cloud_engine.get_profile_by_id(prof_id)
-            if profile:
-                preflight_res = _cloud_engine.run_cloud_preflight_check(profile, api_key=api_key, use_cache=True)
-                if not preflight_res.success:
-                    reason_msg = f"{preflight_res.error_class} — {preflight_res.error_message}"
-                    self._log(f"[PREFLIGHT FAILED] Cloud preflight check failed ({reason_msg}). Starting run deliberately on Local Whisper medium.")
-                    messagebox.showinfo(
-                        "Cloud Preflight Check Failed",
-                        f"Cloud preflight test failed ({preflight_res.error_class}):\n{preflight_res.error_message}\n\n"
-                        "Starting this run deliberately on Local Whisper medium.",
-                        parent=self,
-                    )
-                    selected_engine = "local"
-                    self.engine_var.set("local")
+            cloud_profile_for_preflight = _cloud_engine.get_profile_by_id(prof_id)
 
         self._save_glossary()
         self.is_running = True
+        self._cancel_requested = False
+        self._worker_queue = queue.Queue()
         self.vault.begin_run()
         self._pending_reload = False
         self._reload_banner_var.set("")
@@ -5812,6 +6383,19 @@ class Stage3Tab(ScrollableTab):
         self.btn_run_full.configure(state=tk.DISABLED)
         self.btn_approve_test.configure(state=tk.DISABLED)
         self.btn_rename_speaker.configure(state=tk.DISABLED)
+        for _btn_name in (
+            "btn_retranscribe",
+            "btn_combine_approved",
+            "btn_finalize_names",
+            "btn_reidentify",
+            "btn_undo_reidentify",
+        ):
+            _btn = getattr(self, _btn_name, None)
+            if _btn is not None:
+                try:
+                    _btn.configure(state=tk.DISABLED)
+                except Exception:
+                    pass
         self.btn_cancel.configure(state=tk.NORMAL)
 
         # Initialize Live Timer and Engine metrics (Part 1)
@@ -5819,8 +6403,20 @@ class Stage3Tab(ScrollableTab):
         self._last_manual_scroll_time = 0.0
         self._completed_clips_in_run = []
         self._clips_in_current_run = list(clips_to_run)
+        self._total_clips_in_run = len(clips_to_run)
+        self._current_clip_index = 0
+        self._current_chunk_index = 0
+        self._current_chunk_total = 0
+        self._current_intra_progress_pct = None
+        self._current_substage = "Running preflight checks"
         self._failover_active = False
         self.failover_banner.pack_forget()
+
+        self.stage3_elapsed_var.set("Elapsed: 00:00:00")
+        self.stage3_stage_var.set("Running preflight checks…")
+        self.clip_pct_var.set(f"0/{len(clips_to_run)}")
+        self.chunk_pct_var.set("Checking…")
+        self._set_chunk_bar_mode(None)
 
         if selected_engine == "cloud":
             prof_name = self.profile_var.get().split(" — ")[0].strip()
@@ -5887,17 +6483,150 @@ class Stage3Tab(ScrollableTab):
             timeout_factor=float(self.timeout_factor_var.get()),
         )
 
+        self._pending_worker_preflight = {
+            "has_multi_speaker": has_multi_speaker,
+            "hf_token": hf_tok,
+            "selected_engine": selected_engine,
+            "cloud_profile": cloud_profile_for_preflight,
+            "api_key": api_key,
+        }
+        self._schedule_worker_poll()
         threading.Thread(
             target=self._worker_thread,
             args=(config_path, clips_to_run, output_dir),
             daemon=True,
         ).start()
 
+    def _schedule_worker_poll(self):
+        if self._worker_poll_id is not None:
+            try:
+                self.after_cancel(self._worker_poll_id)
+            except Exception:
+                pass
+            self._worker_poll_id = None
+        if self.is_running:
+            self._worker_poll_id = self.after(40, self._poll_worker_queue)
+
+    def _poll_worker_queue(self):
+        self._worker_poll_id = None
+        if not self.winfo_exists():
+            return
+        terminal = False
+        for _ in range(60):
+            try:
+                item = self._worker_queue.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            if kind == "worker_event":
+                self._handle_worker_event(item[1])
+            elif kind == "progress_hint":
+                self._current_substage = str(item[1])
+                self._current_intra_progress_pct = None
+                self._set_chunk_bar_mode(None)
+                self._refresh_stage3_progress_labels()
+            elif kind == "preflight_hf_blocked":
+                self._on_preflight_hf_blocked(item[1])
+                terminal = True
+                break
+            elif kind == "preflight_cloud_fallback":
+                err_cls, err_msg, reason_msg = item[1], item[2], item[3]
+                self._log(f"[PREFLIGHT FAILED] Cloud preflight check failed ({reason_msg}). Starting run deliberately on Local Whisper medium.")
+                self.engine_var.set("local")
+                self._current_engine_name = "Whisper medium (GPU)" if torch.cuda.is_available() else "Whisper medium (CPU)"
+                messagebox.showinfo(
+                    "Cloud Preflight Check Failed",
+                    f"Cloud preflight test failed ({err_cls}):\n{err_msg}\n\n"
+                    "Starting this run deliberately on Local Whisper medium.",
+                    parent=self,
+                )
+            elif kind == "finished":
+                self._on_job_finished(item[1], item[2])
+                terminal = True
+                break
+            elif kind == "error":
+                self._on_job_error(item[1])
+                terminal = True
+                break
+
+        if not terminal and self.is_running:
+            self._schedule_worker_poll()
+
+    def _on_preflight_hf_blocked(self, msg: str):
+        self.is_running = False
+        if self._ui_timer_id is not None:
+            try:
+                self.after_cancel(self._ui_timer_id)
+            except Exception:
+                pass
+            self._ui_timer_id = None
+        self._stop_chunk_bar(0.0)
+        self.stage3_stage_var.set("Blocked — Hugging Face token required for multi-speaker diarization")
+        self.chunk_pct_var.set("—")
+        self.vault.end_run()
+        if hasattr(self, "vault_chip"):
+            self.vault_chip.refresh()
+        self.btn_cancel.configure(state=tk.DISABLED)
+        self._refresh_status_column()
+        self._on_context_change()
+        messagebox.showerror(
+            "Multi-Speaker Diarization Blocked",
+            f"Multi-speaker sessions require local Pyannote diarization.\n\n"
+            f"{msg}\n\n"
+            f"Please configure a valid Hugging Face token under 'Connections' and accept the gated model terms.",
+            parent=self,
+        )
+
     def _worker_thread(self, config_path, clips_to_run, output_dir):
+        preflight = self._pending_worker_preflight
+        self._pending_worker_preflight = None
+
         def on_event(ev):
-            self.after(0, self._handle_worker_event, ev)
+            self._worker_queue.put(("worker_event", ev))
 
         try:
+            if preflight:
+                if self._cancel_requested:
+                    self._worker_queue.put(("finished", {"processed_count": 0, "skipped_count": 0}, output_dir))
+                    return
+                if preflight.get("has_multi_speaker"):
+                    self._worker_queue.put(("progress_hint", "Verifying Hugging Face access"))
+                    is_ok, msg, _details = hf_preflight.run_hf_preflight_check(preflight.get("hf_token", ""))
+                    if not is_ok:
+                        self._worker_queue.put(("preflight_hf_blocked", msg))
+                        return
+                if self._cancel_requested:
+                    self._worker_queue.put(("finished", {"processed_count": 0, "skipped_count": 0}, output_dir))
+                    return
+                if preflight.get("selected_engine") == "cloud" and preflight.get("cloud_profile") is not None:
+                    self._worker_queue.put(("progress_hint", "Checking NVIDIA Cloud connection"))
+                    prof = preflight["cloud_profile"]
+                    preflight_res = _cloud_engine.run_cloud_preflight_check(
+                        prof, api_key=preflight.get("api_key", ""), use_cache=True
+                    )
+                    if not preflight_res.success:
+                        reason_msg = f"{preflight_res.error_class} — {preflight_res.error_message}"
+                        # Update job config engine on disk before launching worker
+                        try:
+                            with open(config_path, "r", encoding="utf-8") as cf:
+                                cfg = json.load(cf)
+                            cfg["engine"] = "local"
+                            with open(config_path, "w", encoding="utf-8") as cf:
+                                json.dump(cfg, cf, indent=2)
+                        except Exception:
+                            pass
+                        self._worker_queue.put((
+                            "preflight_cloud_fallback",
+                            preflight_res.error_class,
+                            preflight_res.error_message,
+                            reason_msg,
+                        ))
+
+            if self._cancel_requested:
+                self._worker_queue.put(("finished", {"processed_count": 0, "skipped_count": 0}, output_dir))
+                return
+
+            self._worker_queue.put(("progress_hint", "Starting transcription worker"))
             worker_env = None
             key = self.api_key_var.get().strip() or _cloud_engine.get_nvidia_api_key()
             if key:
@@ -5905,9 +6634,9 @@ class Stage3Tab(ScrollableTab):
             summary = self.transcription_mgr.run_worker_blocking(
                 config_path, progress_callback=on_event, env=worker_env
             )
-            self.after(0, self._on_job_finished, summary, output_dir)
+            self._worker_queue.put(("finished", summary, output_dir))
         except Exception as e:
-            self.after(0, lambda err=e: self._on_job_error(str(err)))
+            self._worker_queue.put(("error", str(e)))
 
     def _handle_worker_event(self, ev: dict):
         t = ev.get("type")
@@ -5923,17 +6652,33 @@ class Stage3Tab(ScrollableTab):
                 )
         elif t == "run_summary":
             self._log(f"[SUMMARY] {ev.get('message', '')}")
+        elif t == "status":
+            msg_st = str(ev.get("message") or "Working")
+            self._last_worker_event_monotonic = time.monotonic()
+            self._current_substage = msg_st
+            self._current_intra_progress_pct = None
+            self._set_chunk_bar_mode(None)
+            self._refresh_stage3_progress_labels()
         elif t == "model_loaded":
+            self._last_worker_event_monotonic = time.monotonic()
             self._log(f"[INIT] Model '{ev.get('model')}' loaded on {ev.get('device')} in {ev.get('load_time')}s.")
+            self._current_substage = "Model ready"
+            self._refresh_stage3_progress_labels()
         elif t == "clip_start":
             forced_flag = " [FORCED]" if ev.get("forced") else ""
             clip_name = ev.get("clip")
             self._currently_transcribing_clip = clip_name
             self._current_clip_start_monotonic = time.monotonic()
             self._last_worker_event_monotonic = time.monotonic()
+            self._current_clip_index = int(ev.get("index") or 1)
+            self._total_clips_in_run = int(ev.get("total") or self._total_clips_in_run or 1)
+            self._current_chunk_index = 0
+            self._current_chunk_total = 0
             self._current_intra_progress_pct = None
             self._current_substage = "Transcribing"
             self._failover_active = False
+            self._set_chunk_bar_mode(0.0)
+            self._refresh_stage3_progress_labels()
 
             for idx, c in enumerate(self.clips, 1):
                 if c.get("name") == clip_name:
@@ -5956,12 +6701,30 @@ class Stage3Tab(ScrollableTab):
 
         elif t == "progress":
             self._last_worker_event_monotonic = time.monotonic()
+            if ev.get("index") is not None:
+                self._current_clip_index = int(ev["index"])
+            if ev.get("total") is not None:
+                self._total_clips_in_run = int(ev["total"])
+            if ev.get("chunk_index") is not None:
+                self._current_chunk_index = int(ev["chunk_index"])
+            if ev.get("chunk_total") is not None:
+                self._current_chunk_total = int(ev["chunk_total"])
             if ev.get("percent") is not None:
                 self._current_intra_progress_pct = float(ev["percent"])
             elif ev.get("progress_pct") is not None:
                 self._current_intra_progress_pct = float(ev["progress_pct"])
+            else:
+                self._current_intra_progress_pct = None
             if ev.get("substage"):
                 self._current_substage = str(ev["substage"])
+            self._set_chunk_bar_mode(self._current_intra_progress_pct)
+            if self._total_clips_in_run > 0 and self._current_clip_index > 0:
+                frac = (self._current_intra_progress_pct or 0.0) / 100.0
+                self.prog_bar["value"] = min(
+                    float(self._total_clips_in_run),
+                    max(0.0, float(self._current_clip_index - 1) + frac),
+                )
+            self._refresh_stage3_progress_labels()
 
         elif t == "clip_complete":
             self._last_worker_event_monotonic = time.monotonic()
@@ -5972,6 +6735,10 @@ class Stage3Tab(ScrollableTab):
             eng_used = ev.get("engine", "")
 
             self._completed_clips_in_run.append({"clip": ev.get("clip"), "time": float(elapsed)})
+            self._current_intra_progress_pct = 100.0
+            self._current_substage = "Clip complete"
+            self._set_chunk_bar_mode(100.0)
+            self._refresh_stage3_progress_labels()
 
             if "cloud" in eng_used.lower():
                 self._session_cloud_minutes += dur / 60.0
@@ -6089,9 +6856,26 @@ class Stage3Tab(ScrollableTab):
             except Exception:
                 pass
             self._ui_timer_id = None
+        if self._worker_poll_id is not None:
+            try:
+                self.after_cancel(self._worker_poll_id)
+            except Exception:
+                pass
+            self._worker_poll_id = None
 
         self._currently_transcribing_clip = None
         self._current_running_iid = None
+        self._stop_chunk_bar(100.0 if summary.get("processed_count", 0) > 0 else 0.0)
+        if self._run_start_monotonic > 0.0:
+            self.stage3_elapsed_var.set(
+                f"Elapsed: {format_duration_hhmmss(max(0.0, time.monotonic() - self._run_start_monotonic))}"
+            )
+        self.stage3_stage_var.set("Done" if not self._cancel_requested else "Cancelled")
+        self.chunk_pct_var.set("Done" if not self._cancel_requested else "Cancelled")
+        if self._total_clips_in_run > 0:
+            done_tot = int(summary.get("processed_count", 0)) + int(summary.get("skipped_count", 0))
+            self.prog_bar["value"] = min(self._total_clips_in_run, max(done_tot, len(self._completed_clips_in_run)))
+            self.clip_pct_var.set(f"{min(self._total_clips_in_run, max(done_tot, len(self._completed_clips_in_run)))}/{self._total_clips_in_run}")
         self.vault.end_run()
         if hasattr(self, "vault_chip"):
             self.vault_chip.refresh()
@@ -6110,6 +6894,9 @@ class Stage3Tab(ScrollableTab):
         # Re-enable rename button
         if self.manifest_data.get("sessions"):
             self.btn_rename_speaker.configure(state=tk.NORMAL)
+
+        if self._cancel_requested:
+            return
 
         paths  = self._paths()
         banner = format_paths_log_header(paths) + "\n\n" if paths else ""
@@ -6136,9 +6923,18 @@ class Stage3Tab(ScrollableTab):
             except Exception:
                 pass
             self._ui_timer_id = None
+        if self._worker_poll_id is not None:
+            try:
+                self.after_cancel(self._worker_poll_id)
+            except Exception:
+                pass
+            self._worker_poll_id = None
 
         self._currently_transcribing_clip = None
         self._current_running_iid = None
+        self._stop_chunk_bar(0.0)
+        self.stage3_stage_var.set("Error — transcription stopped")
+        self.chunk_pct_var.set("—")
         self.vault.end_run()
         if hasattr(self, "vault_chip"):
             self.vault_chip.refresh()
@@ -6162,6 +6958,7 @@ class Stage3Tab(ScrollableTab):
 
     def _cancel_run(self):
         if self.is_running:
+            self._cancel_requested = True
             self.is_running = False
             if self._ui_timer_id is not None:
                 try:
@@ -6169,6 +6966,25 @@ class Stage3Tab(ScrollableTab):
                 except Exception:
                     pass
                 self._ui_timer_id = None
+            if self._worker_poll_id is not None:
+                try:
+                    self.after_cancel(self._worker_poll_id)
+                except Exception:
+                    pass
+                self._worker_poll_id = None
+            self._stop_chunk_bar(0.0)
+            self.stage3_stage_var.set("Cancelled — partial progress saved")
+            self.chunk_pct_var.set("Cancelled")
+            self.btn_cancel.configure(state=tk.DISABLED)
+            self.btn_run_test.configure(state=tk.NORMAL if self.clips else tk.DISABLED)
+            if self.manifest_data.get("sessions"):
+                self.btn_rename_speaker.configure(state=tk.NORMAL)
+            if hasattr(self, "btn_retranscribe"):
+                self.btn_retranscribe.configure(state=tk.NORMAL if self.clips else tk.DISABLED)
+            paths = self._paths()
+            if paths and TranscriptionManager.is_test_approved(paths.get("scribe", "")):
+                self.btn_run_full.configure(state=tk.NORMAL)
+            self._update_combine_and_approval_ui()
             self.vault.end_run()
             if hasattr(self, "vault_chip"):
                 self.vault_chip.refresh()

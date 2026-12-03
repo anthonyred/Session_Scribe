@@ -141,6 +141,8 @@ def set_window_dark_title_bar(root_or_hwnd: Any, dark: bool = True) -> bool:
     """
     Configure Windows DWM to draw an immersive dark or light title bar.
     In Tkinter, root.winfo_id() is often a child window; we resolve parent HWND if needed.
+    Skips redundant DwmSetWindowAttribute calls when the target HWND + dark state has not changed,
+    and defers unmapped Tk/Toplevel windows until their first <Map> event.
     """
     if sys.platform != "win32":
         return False
@@ -148,8 +150,27 @@ def set_window_dark_title_bar(root_or_hwnd: Any, dark: bool = True) -> bool:
         import ctypes
         from ctypes import wintypes, c_int, byref
 
+        is_widget = hasattr(root_or_hwnd, "winfo_id")
+        if is_widget:
+            try:
+                if not root_or_hwnd.winfo_ismapped():
+                    setattr(root_or_hwnd, "_ss_pending_dwm_dark", bool(dark))
+                    if not getattr(root_or_hwnd, "_ss_dwm_map_bound", False):
+                        setattr(root_or_hwnd, "_ss_dwm_map_bound", True)
+
+                        def _on_first_map(ev, w=root_or_hwnd):
+                            if getattr(ev, "widget", None) is w and not getattr(w, "_ss_dwm_map_done", False):
+                                setattr(w, "_ss_dwm_map_done", True)
+                                desired = getattr(w, "_ss_pending_dwm_dark", bool(dark))
+                                set_window_dark_title_bar(w, dark=desired)
+
+                        root_or_hwnd.bind("<Map>", _on_first_map, add="+")
+                    return True
+            except Exception:
+                pass
+
         hwnd = root_or_hwnd
-        if hasattr(root_or_hwnd, "winfo_id"):
+        if is_widget:
             try:
                 raw_id = root_or_hwnd.winfo_id()
                 parent = ctypes.windll.user32.GetParent(raw_id)
@@ -160,6 +181,10 @@ def set_window_dark_title_bar(root_or_hwnd: Any, dark: bool = True) -> bool:
         if not hwnd:
             return False
 
+        desired_state = (int(hwnd), bool(dark))
+        if is_widget and getattr(root_or_hwnd, "_ss_last_dwm_state", None) == desired_state:
+            return True
+
         dwmapi = ctypes.windll.dwmapi
         DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19
@@ -168,6 +193,8 @@ def set_window_dark_title_bar(root_or_hwnd: Any, dark: bool = True) -> bool:
         res = dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, byref(val), ctypes.sizeof(val))
         if res != 0:
             dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, byref(val), ctypes.sizeof(val))
+        if is_widget:
+            setattr(root_or_hwnd, "_ss_last_dwm_state", desired_state)
         return True
     except Exception:
         return False
@@ -265,6 +292,19 @@ PALETTE_LIGHT = {
     "success_fg": "#15803D",
     "warning_fg": "#B45309",
     "error_fg": "#B91C1C",
+    "editor_bg": "#FFFFFF",
+    "editor_readonly_bg": "#F8FAFC",
+    "editor_fg": "#111827",
+    "editor_cursor": "#1D4ED8",
+    "editor_sel_bg": "#BFDBFE",
+    "editor_sel_fg": "#0B2545",
+    "find_match_bg": "#FEF08A",
+    "find_match_fg": "#111827",
+    "find_active_bg": "#C2410C",
+    "find_active_fg": "#FFFFFF",
+    "editor_header_fg": "#475569",
+    "editor_speaker_fg": "#1E3A8A",
+    "editor_timestamp_fg": "#334155",
     "msg_themes": {
         "info": {"bg": "#EFF6FF", "fg": "#1E3A8A", "bar": "#1D4ED8"},
         "success": {"bg": "#F0FDF4", "fg": "#14532D", "bar": "#16A34A"},
@@ -317,6 +357,19 @@ PALETTE_GRAPHITE = {
     "success_fg": "#86EFAC",
     "warning_fg": "#FDE047",
     "error_fg": "#FCA5A5",
+    "editor_bg": "#1F1F23",
+    "editor_readonly_bg": "#18181B",
+    "editor_fg": "#F5F5F7",
+    "editor_cursor": "#60A5FA",
+    "editor_sel_bg": "#1E40AF",
+    "editor_sel_fg": "#FFFFFF",
+    "find_match_bg": "#78350F",
+    "find_match_fg": "#FEF08A",
+    "find_active_bg": "#F59E0B",
+    "find_active_fg": "#111827",
+    "editor_header_fg": "#A1A1AA",
+    "editor_speaker_fg": "#93C5FD",
+    "editor_timestamp_fg": "#B8B8BD",
     "msg_themes": {
         "info": {"bg": "#102A45", "fg": "#93C5FD", "bar": "#0A84FF"},
         "success": {"bg": "#14381C", "fg": "#86EFAC", "bar": "#30D158"},
@@ -369,6 +422,19 @@ PALETTE_MIDNIGHT = {
     "success_fg": "#7EE787",
     "warning_fg": "#E3B341",
     "error_fg": "#FFA198",
+    "editor_bg": "#161B22",
+    "editor_readonly_bg": "#0D1117",
+    "editor_fg": "#F0F6FC",
+    "editor_cursor": "#58A6FF",
+    "editor_sel_bg": "#1F6FEB",
+    "editor_sel_fg": "#FFFFFF",
+    "find_match_bg": "#633C01",
+    "find_match_fg": "#FDE68A",
+    "find_active_bg": "#F59E0B",
+    "find_active_fg": "#111827",
+    "editor_header_fg": "#8B949E",
+    "editor_speaker_fg": "#79C0FF",
+    "editor_timestamp_fg": "#B0B8C4",
     "msg_themes": {
         "info": {"bg": "#112240", "fg": "#79C0FF", "bar": "#1F6FEB"},
         "success": {"bg": "#112E1B", "fg": "#7EE787", "bar": "#2EA043"},
@@ -419,6 +485,19 @@ COLOR_INFO_FG = PALETTE_LIGHT["info_fg"]
 COLOR_SUCCESS_FG = PALETTE_LIGHT["success_fg"]
 COLOR_WARNING_FG = PALETTE_LIGHT["warning_fg"]
 COLOR_ERROR_FG = PALETTE_LIGHT["error_fg"]
+COLOR_EDITOR_BG = PALETTE_LIGHT["editor_bg"]
+COLOR_EDITOR_READONLY_BG = PALETTE_LIGHT["editor_readonly_bg"]
+COLOR_EDITOR_FG = PALETTE_LIGHT["editor_fg"]
+COLOR_EDITOR_CURSOR = PALETTE_LIGHT["editor_cursor"]
+COLOR_EDITOR_SEL_BG = PALETTE_LIGHT["editor_sel_bg"]
+COLOR_EDITOR_SEL_FG = PALETTE_LIGHT["editor_sel_fg"]
+COLOR_FIND_MATCH_BG = PALETTE_LIGHT["find_match_bg"]
+COLOR_FIND_MATCH_FG = PALETTE_LIGHT["find_match_fg"]
+COLOR_FIND_ACTIVE_BG = PALETTE_LIGHT["find_active_bg"]
+COLOR_FIND_ACTIVE_FG = PALETTE_LIGHT["find_active_fg"]
+COLOR_EDITOR_HEADER_FG = PALETTE_LIGHT["editor_header_fg"]
+COLOR_EDITOR_SPEAKER_FG = PALETTE_LIGHT["editor_speaker_fg"]
+COLOR_EDITOR_TIMESTAMP_FG = PALETTE_LIGHT["editor_timestamp_fg"]
 
 STATUS_COLORS: Dict[str, Tuple[str, str]] = {
     "done": (COLOR_ROW_EVEN, COLOR_TEXT_PRIMARY),
@@ -462,6 +541,12 @@ THEME_COLOR_PAIRS = [
     ("Success message text on success bg", PALETTE_LIGHT["msg_themes"]["success"]["fg"], PALETTE_LIGHT["msg_themes"]["success"]["bg"]),
     ("Warning message text on warning bg", PALETTE_LIGHT["msg_themes"]["warning"]["fg"], PALETTE_LIGHT["msg_themes"]["warning"]["bg"]),
     ("Error message text on error bg", PALETTE_LIGHT["msg_themes"]["error"]["fg"], PALETTE_LIGHT["msg_themes"]["error"]["bg"]),
+    ("Light editor fg on bg", PALETTE_LIGHT["editor_fg"], PALETTE_LIGHT["editor_bg"]),
+    ("Light editor fg on readonly bg", PALETTE_LIGHT["editor_fg"], PALETTE_LIGHT["editor_readonly_bg"]),
+    ("Light editor selection fg on bg", PALETTE_LIGHT["editor_sel_fg"], PALETTE_LIGHT["editor_sel_bg"]),
+    ("Light find match fg on bg", PALETTE_LIGHT["find_match_fg"], PALETTE_LIGHT["find_match_bg"]),
+    ("Light find active fg on bg", PALETTE_LIGHT["find_active_fg"], PALETTE_LIGHT["find_active_bg"]),
+    ("Light editor speaker fg on bg", PALETTE_LIGHT["editor_speaker_fg"], PALETTE_LIGHT["editor_bg"]),
 
     # Dark theme pairs
     ("Dark title on dark header", PALETTE_DARK["title_text"], PALETTE_DARK["header_band"]),
@@ -476,6 +561,12 @@ THEME_COLOR_PAIRS = [
     ("Dark running tint fg on bg", PALETTE_DARK["tint_running_fg"], PALETTE_DARK["tint_running_bg"]),
     ("Dark failed tint fg on bg", PALETTE_DARK["tint_failed_fg"], PALETTE_DARK["tint_failed_bg"]),
     ("Dark diff tint fg on bg", PALETTE_DARK["tint_diff_fg"], PALETTE_DARK["tint_diff_bg"]),
+    ("Dark editor fg on bg", PALETTE_DARK["editor_fg"], PALETTE_DARK["editor_bg"]),
+    ("Dark editor fg on readonly bg", PALETTE_DARK["editor_fg"], PALETTE_DARK["editor_readonly_bg"]),
+    ("Dark editor selection fg on bg", PALETTE_DARK["editor_sel_fg"], PALETTE_DARK["editor_sel_bg"]),
+    ("Dark find match fg on bg", PALETTE_DARK["find_match_fg"], PALETTE_DARK["find_match_bg"]),
+    ("Dark find active fg on bg", PALETTE_DARK["find_active_fg"], PALETTE_DARK["find_active_bg"]),
+    ("Dark editor speaker fg on bg", PALETTE_DARK["editor_speaker_fg"], PALETTE_DARK["editor_bg"]),
 
     # Midnight theme pairs (Palette B)
     ("Midnight title on dark header", PALETTE_MIDNIGHT["title_text"], PALETTE_MIDNIGHT["header_band"]),
@@ -493,6 +584,12 @@ THEME_COLOR_PAIRS = [
     ("Midnight success text on bg", PALETTE_MIDNIGHT["msg_themes"]["success"]["fg"], PALETTE_MIDNIGHT["msg_themes"]["success"]["bg"]),
     ("Midnight warning text on bg", PALETTE_MIDNIGHT["msg_themes"]["warning"]["fg"], PALETTE_MIDNIGHT["msg_themes"]["warning"]["bg"]),
     ("Midnight error text on bg", PALETTE_MIDNIGHT["msg_themes"]["error"]["fg"], PALETTE_MIDNIGHT["msg_themes"]["error"]["bg"]),
+    ("Midnight editor fg on bg", PALETTE_MIDNIGHT["editor_fg"], PALETTE_MIDNIGHT["editor_bg"]),
+    ("Midnight editor fg on readonly bg", PALETTE_MIDNIGHT["editor_fg"], PALETTE_MIDNIGHT["editor_readonly_bg"]),
+    ("Midnight editor selection fg on bg", PALETTE_MIDNIGHT["editor_sel_fg"], PALETTE_MIDNIGHT["editor_sel_bg"]),
+    ("Midnight find match fg on bg", PALETTE_MIDNIGHT["find_match_fg"], PALETTE_MIDNIGHT["find_match_bg"]),
+    ("Midnight find active fg on bg", PALETTE_MIDNIGHT["find_active_fg"], PALETTE_MIDNIGHT["find_active_bg"]),
+    ("Midnight editor speaker fg on bg", PALETTE_MIDNIGHT["editor_speaker_fg"], PALETTE_MIDNIGHT["editor_bg"]),
 ]
 
 
@@ -508,6 +605,10 @@ def _apply_palette(mode: str) -> None:
     global TINT_FAILED_BG, TINT_FAILED_FG, TINT_DIFF_BG, TINT_DIFF_FG, COLOR_INPUT_BG
     global COLOR_INPUT_BORDER, COLOR_BORDER_FOCUS, COLOR_READONLY_BG
     global COLOR_INFO_FG, COLOR_SUCCESS_FG, COLOR_WARNING_FG, COLOR_ERROR_FG
+    global COLOR_EDITOR_BG, COLOR_EDITOR_READONLY_BG, COLOR_EDITOR_FG, COLOR_EDITOR_CURSOR
+    global COLOR_EDITOR_SEL_BG, COLOR_EDITOR_SEL_FG, COLOR_FIND_MATCH_BG, COLOR_FIND_MATCH_FG
+    global COLOR_FIND_ACTIVE_BG, COLOR_FIND_ACTIVE_FG, COLOR_EDITOR_HEADER_FG
+    global COLOR_EDITOR_SPEAKER_FG, COLOR_EDITOR_TIMESTAMP_FG
     global STATUS_COLORS, MSG_THEMES
 
     mode_lower = mode.lower()
@@ -557,6 +658,19 @@ def _apply_palette(mode: str) -> None:
     COLOR_SUCCESS_FG = p.get("success_fg", "#15803D")
     COLOR_WARNING_FG = p.get("warning_fg", "#B45309")
     COLOR_ERROR_FG = p.get("error_fg", "#B91C1C")
+    COLOR_EDITOR_BG = p.get("editor_bg", p.get("input_bg", p["card_bg"]))
+    COLOR_EDITOR_READONLY_BG = p.get("editor_readonly_bg", p.get("readonly_bg", p["disabled_bg"]))
+    COLOR_EDITOR_FG = p.get("editor_fg", p["text_primary"])
+    COLOR_EDITOR_CURSOR = p.get("editor_cursor", p["text_primary"])
+    COLOR_EDITOR_SEL_BG = p.get("editor_sel_bg", p["row_sel_bg"])
+    COLOR_EDITOR_SEL_FG = p.get("editor_sel_fg", p["row_sel_fg"])
+    COLOR_FIND_MATCH_BG = p.get("find_match_bg", p["tint_diff_bg"])
+    COLOR_FIND_MATCH_FG = p.get("find_match_fg", p["tint_diff_fg"])
+    COLOR_FIND_ACTIVE_BG = p.get("find_active_bg", p["primary_btn"])
+    COLOR_FIND_ACTIVE_FG = p.get("find_active_fg", "#FFFFFF")
+    COLOR_EDITOR_HEADER_FG = p.get("editor_header_fg", p["text_secondary"])
+    COLOR_EDITOR_SPEAKER_FG = p.get("editor_speaker_fg", p["info_fg"])
+    COLOR_EDITOR_TIMESTAMP_FG = p.get("editor_timestamp_fg", p["text_secondary"])
 
     STATUS_COLORS.clear()
     STATUS_COLORS.update({
@@ -691,7 +805,13 @@ def init_theme_fonts(root: tk.Misc, scale: float = 1.0) -> None:
 def _create_tab_images(root: tk.Misc, force_refresh: bool = False) -> Tuple[tk.PhotoImage, tk.PhotoImage]:
     """Create tab background images with 3px blue underline on selected tab."""
     global _TAB_IMAGES
-    if not force_refresh and "unselected" in _TAB_IMAGES and "selected" in _TAB_IMAGES:
+    root_tk = getattr(root, "tk", None)
+    if (
+        not force_refresh
+        and "unselected" in _TAB_IMAGES
+        and "selected" in _TAB_IMAGES
+        and getattr(_TAB_IMAGES["unselected"], "tk", None) is root_tk
+    ):
         return _TAB_IMAGES["unselected"], _TAB_IMAGES["selected"]
 
     img_unselected = tk.PhotoImage(master=root, width=16, height=16)
@@ -728,6 +848,52 @@ _LAST_APPLIED_STATE: Dict[str, Any] = {
 }
 _APPLY_TIMESTAMPS: List[float] = []
 _IN_APPLY_THEME: bool = False
+_THEME_LISTENERS: List[Tuple[tk.Misc, Callable[[], None]]] = []
+
+
+def get_effective_theme() -> str:
+    """Return the currently active effective theme ('light' or 'dark')."""
+    return _EFFECTIVE_THEME
+
+
+def register_theme_dialog(win: tk.Misc, callback: Callable[[], None]) -> None:
+    """Register an open Toplevel/widget callback to refresh cleanly when global theme changes."""
+    global _THEME_LISTENERS
+    _THEME_LISTENERS = [
+        (w, cb) for w, cb in _THEME_LISTENERS if w is not win and _widget_alive(w)
+    ]
+    _THEME_LISTENERS.append((win, callback))
+
+    def _on_destroy(event, target=win):
+        global _THEME_LISTENERS
+        if event.widget is target:
+            _THEME_LISTENERS = [(w, cb) for w, cb in _THEME_LISTENERS if w is not target]
+
+    try:
+        win.bind("<Destroy>", _on_destroy, add="+")
+    except Exception:
+        pass
+
+
+def _widget_alive(win: tk.Misc) -> bool:
+    try:
+        return bool(win.winfo_exists())
+    except Exception:
+        return False
+
+
+def _notify_theme_listeners() -> None:
+    """Invoke live registered theme refresh callbacks without destroying windows."""
+    global _THEME_LISTENERS
+    alive: List[Tuple[tk.Misc, Callable[[], None]]] = []
+    for win, cb in list(_THEME_LISTENERS):
+        if _widget_alive(win):
+            alive.append((win, cb))
+            try:
+                cb()
+            except Exception:
+                pass
+    _THEME_LISTENERS = alive
 
 
 def apply_global_theme(
@@ -764,13 +930,20 @@ def apply_global_theme(
         effective = "light"
 
     # Idempotency check: if state is identical and not forced, return immediately
+    # (unless *root* is a fresh Tk interpreter whose named fonts aren't registered yet).
+    fonts_ready = True
+    try:
+        fonts_ready = "SS_Body" in font.names(root)
+    except Exception:
+        fonts_ready = False
     new_state = {
         "scale": round(float(scale), 2),
         "density": str(density),
         "theme_mode": str(theme_mode),
         "effective": effective,
+        "tk_id": id(getattr(root, "tk", root)),
     }
-    if not force and new_state == _LAST_APPLIED_STATE:
+    if not force and fonts_ready and new_state == _LAST_APPLIED_STATE:
         return effective
 
     _IN_APPLY_THEME = True
@@ -1097,6 +1270,7 @@ def apply_global_theme(
             lightcolor=COLOR_PRIMARY_BTN,
             darkcolor=COLOR_PRIMARY_BTN,
         )
+        _notify_theme_listeners()
         return effective
     finally:
         _IN_APPLY_THEME = False
@@ -1206,6 +1380,9 @@ class MessageBar(tk.Frame):
     def _on_configure(self, event) -> None:
         if (event.widget == self or str(event.widget) == str(self)) and hasattr(self, "_lbl") and self._lbl.winfo_exists():
             w = event.width if getattr(event, "width", 0) > 1 else self.winfo_width()
+            if abs(w - getattr(self, "_last_msg_w", -1)) <= 4:
+                return
+            self._last_msg_w = w
             try:
                 top = self.winfo_toplevel()
                 if top and top.winfo_exists():
@@ -1498,14 +1675,18 @@ class TextSizeDialog(tk.Toplevel):
         ttk.Button(btn_row, text="Reset to 100%", command=self._reset_100).pack(side=tk.LEFT)
         ttk.Button(btn_row, text="Close", style="Primary.TButton", command=self.destroy).pack(side=tk.RIGHT)
 
-        tk.Label(content, text="UI Text Size", font="SS_Section", bg=COLOR_CARD_BG, fg=COLOR_HEADER_NAVY if _EFFECTIVE_THEME == "light" else COLOR_TITLE_WHITE).pack(anchor=tk.W)
-        tk.Label(
+        self.lbl_heading = tk.Label(content, text="UI Text Size", font="SS_Section", bg=COLOR_CARD_BG, fg=COLOR_HEADER_NAVY if _EFFECTIVE_THEME == "light" else COLOR_TITLE_WHITE)
+        self.lbl_heading.pack(anchor=tk.W)
+        self.lbl_desc = tk.Label(
             content,
             text="Adjust text scaling from 85% to 150%. Changes apply in real time.",
             font="SS_Body",
             bg=COLOR_CARD_BG,
             fg=COLOR_TEXT_SECONDARY,
-        ).pack(anchor=tk.W, pady=(2, 12))
+            wraplength=420,
+            justify=tk.LEFT,
+        )
+        self.lbl_desc.pack(anchor=tk.W, fill=tk.X, pady=(2, 12))
 
         slider_row = tk.Frame(content, bg=COLOR_CARD_BG)
         slider_row.pack(fill=tk.X, pady=4)
@@ -1529,10 +1710,30 @@ class TextSizeDialog(tk.Toplevel):
         self.preview_heading = tk.Label(self.preview_frame, text="Sample Heading", font="SS_Section", bg=COLOR_APP_BG, fg=COLOR_HEADER_NAVY if _EFFECTIVE_THEME == "light" else COLOR_TITLE_WHITE)
         self.preview_heading.pack(anchor=tk.W)
 
-        self.preview_body = tk.Label(self.preview_frame, text="Sample body text in Segoe UI Variable.", font="SS_Body", bg=COLOR_APP_BG, fg=COLOR_TEXT_PRIMARY)
-        self.preview_body.pack(anchor=tk.W)
+        self.preview_body = tk.Label(
+            self.preview_frame,
+            text="Sample body text in Segoe UI Variable.",
+            font="SS_Body",
+            bg=COLOR_APP_BG,
+            fg=COLOR_TEXT_PRIMARY,
+            wraplength=400,
+            justify=tk.LEFT,
+        )
+        self.preview_body.pack(anchor=tk.W, fill=tk.X)
 
-        center_dialog(self, parent, width=440, height=320, min_width=380, min_height=260)
+        def _on_ts_configure(event):
+            if event.widget is self:
+                avail = max(220, event.width - 80)
+                if abs(avail - getattr(self, "_last_ts_wrap", -1)) <= 4:
+                    return
+                self._last_ts_wrap = avail
+                if self.lbl_desc.winfo_exists():
+                    self.lbl_desc.configure(wraplength=avail)
+                if self.preview_body.winfo_exists():
+                    self.preview_body.configure(wraplength=max(200, avail - 20))
+
+        self.bind("<Configure>", _on_ts_configure, add="+")
+        center_dialog(self, parent, width=500, height=340, min_width=400, min_height=280)
         self.bind("<Escape>", lambda _e: self.destroy())
 
     def _on_slider_moved(self, _val: str) -> None:
@@ -1640,13 +1841,17 @@ class CollapsibleSection(ttk.Frame):
 # ---------------------------------------------------------------------------
 
 def style_code_panel(widget: tk.Misc, readonly: bool = False) -> None:
-    """Style a tk.Text or ScrolledText as a modern elevated monospace code card."""
+    """Style a tk.Text or ScrolledText as a modern elevated monospace code/transcript card."""
     try:
+        bg_color = COLOR_EDITOR_READONLY_BG if readonly else COLOR_EDITOR_BG
         widget.configure(
             font="SS_Code",
-            bg=COLOR_INPUT_BG,
-            fg=COLOR_TEXT_PRIMARY,
-            insertbackground=COLOR_TEXT_PRIMARY,
+            bg=bg_color,
+            fg=COLOR_EDITOR_FG,
+            insertbackground=COLOR_EDITOR_CURSOR,
+            selectbackground=COLOR_EDITOR_SEL_BG,
+            selectforeground=COLOR_EDITOR_SEL_FG,
+            inactiveselectbackground=COLOR_EDITOR_SEL_BG,
             highlightthickness=1,
             highlightbackground=COLOR_BORDER,
             highlightcolor=COLOR_BORDER_FOCUS,
@@ -1655,8 +1860,11 @@ def style_code_panel(widget: tk.Misc, readonly: bool = False) -> None:
             pady=6,
         )
         if hasattr(widget, "frame"):
-            widget.frame.configure(bg=COLOR_CARD_BG)
-        if hasattr(widget, "vbar"):
+            try:
+                widget.frame.configure(bg=COLOR_CARD_BG)
+            except Exception:
+                pass
+        if hasattr(widget, "vbar") and isinstance(widget.vbar, tk.Scrollbar):
             widget.vbar.configure(
                 bg=COLOR_CARD_BG,
                 troughcolor=COLOR_APP_BG,
@@ -1667,13 +1875,163 @@ def style_code_panel(widget: tk.Misc, readonly: bool = False) -> None:
         pass
 
 
+def bind_debounced_width_configure(
+    win: tk.Misc,
+    on_width_change: Callable[[int], None],
+    delay_ms: int = 45,
+) -> None:
+    """
+    Bind a debounced width-only <Configure> handler to *win*.
+    Fires *on_width_change(width)* only when ``win`` width changes by > 3px.
+    """
+    state = {"after_id": None, "last_w": -1, "pending_w": -1}
+
+    def _apply():
+        state["after_id"] = None
+        try:
+            if not win.winfo_exists():
+                return
+            w = state["pending_w"]
+            if w > 1 and abs(w - state["last_w"]) > 3:
+                state["last_w"] = w
+                on_width_change(w)
+        except Exception:
+            pass
+
+    def _on_cfg(event):
+        if getattr(event, "widget", None) is not win:
+            return
+        w = int(getattr(event, "width", 0) or 0)
+        if w <= 1 or abs(w - state["last_w"]) <= 3:
+            return
+        state["pending_w"] = w
+        if state["after_id"] is not None:
+            try:
+                win.after_cancel(state["after_id"])
+            except Exception:
+                pass
+        if delay_ms <= 0:
+            _apply()
+        else:
+            state["after_id"] = win.after(delay_ms, _apply)
+
+    def _on_destroy(event):
+        if getattr(event, "widget", None) is win and state["after_id"] is not None:
+            try:
+                win.after_cancel(state["after_id"])
+            except Exception:
+                pass
+            state["after_id"] = None
+
+    win.bind("<Configure>", _on_cfg, add="+")
+    win.bind("<Destroy>", _on_destroy, add="+")
+
+
 def style_toplevel(win: tk.Toplevel) -> None:
     """Configure Toplevel background and immersive titlebar for current theme."""
     try:
-        win.configure(bg=COLOR_APP_BG)
+        desired_bg = COLOR_APP_BG
+        try:
+            if win.cget("bg") != desired_bg:
+                win.configure(bg=desired_bg)
+        except Exception:
+            win.configure(bg=desired_bg)
         set_window_dark_title_bar(win, dark=(_EFFECTIVE_THEME == "dark"))
     except Exception:
         pass
+
+
+def _apply_win32_window_buttons(
+    win: tk.Toplevel, maximize: bool = True, minimize: bool = False
+) -> None:
+    """Restore Win32 WS_MAXIMIZEBOX / WS_MINIMIZEBOX stripped by transient(parent)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        win.update_idletasks()
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        if not hwnd:
+            return
+
+        GWL_STYLE = -16
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_THICKFRAME = 0x00040000
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        SC_MAXIMIZE = 0xF030
+        SC_MINIMIZE = 0xF020
+        MF_BYCOMMAND = 0x0000
+        MF_ENABLED = 0x0000
+        MF_GRAYED = 0x0001
+
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        new_style = style | WS_THICKFRAME
+        if maximize:
+            new_style |= WS_MAXIMIZEBOX
+        else:
+            new_style &= ~WS_MAXIMIZEBOX
+        if minimize:
+            new_style |= WS_MINIMIZEBOX
+        else:
+            new_style &= ~WS_MINIMIZEBOX
+
+        if new_style != style:
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+
+        hmenu = user32.GetSystemMenu(hwnd, False)
+        if hmenu:
+            user32.EnableMenuItem(
+                hmenu, SC_MAXIMIZE, MF_BYCOMMAND | (MF_ENABLED if maximize else MF_GRAYED)
+            )
+            user32.EnableMenuItem(
+                hmenu, SC_MINIMIZE, MF_BYCOMMAND | (MF_ENABLED if minimize else MF_GRAYED)
+            )
+    except Exception:
+        pass
+
+
+def enable_window_buttons(
+    win: tk.Toplevel, maximize: bool = True, minimize: bool = False
+) -> None:
+    """
+    Enable resizable frame and Maximize (and optionally Minimize) chrome on a Toplevel.
+
+    Note: ``win.transient(parent)`` on Windows strips ``WS_MAXIMIZEBOX`` from the
+    native frame. Calling this helper after ``transient()`` and on ``<Map>`` restores
+    the title-bar Maximize/Restore button safely.
+    """
+    try:
+        win.resizable(True, True)
+    except Exception:
+        pass
+    _apply_win32_window_buttons(win, maximize=maximize, minimize=minimize)
+    if not getattr(win, "_ss_win_btns_bound", False):
+        win._ss_win_btns_bound = True
+        try:
+            def _on_map_btns(ev, w=win, mx=maximize, mn=minimize):
+                if getattr(ev, "widget", None) is w and getattr(w, "_ss_win_btns_state", None) != (mx, mn):
+                    _apply_win32_window_buttons(w, maximize=mx, minimize=mn)
+                    setattr(w, "_ss_win_btns_state", (mx, mn))
+
+            win.bind("<Map>", _on_map_btns, add="+")
+        except Exception:
+            pass
 
 
 def center_dialog(
@@ -1694,17 +2052,11 @@ def center_dialog(
     except Exception:
         pass
 
-    # Determine dimensions
-    w = width if width and width > 0 else dialog.winfo_reqwidth()
-    h = height if height and height > 0 else dialog.winfo_reqheight()
-
-    # Enforce minimums
-    mw_limit = min_width if min_width is not None else min(400, w)
-    mh_limit = min_height if min_height is not None else min(260, h)
-    try:
-        dialog.minsize(mw_limit, mh_limit)
-    except Exception:
-        pass
+    # Determine dimensions: honor both requested minimum target and actual content req size
+    req_w = dialog.winfo_reqwidth()
+    req_h = dialog.winfo_reqheight()
+    w = max(width or 0, req_w)
+    h = max(height or 0, req_h)
 
     # Monitor / screen bounds
     try:
@@ -1716,6 +2068,18 @@ def center_dialog(
         w = min(w, mw - 20)
     if mh > 100:
         h = min(h, mh - 40)
+
+    # Enforce minimums (clamped to work area)
+    mw_limit = min_width if min_width is not None else min(400, w)
+    mh_limit = min_height if min_height is not None else min(260, h)
+    if mw > 100:
+        mw_limit = min(mw_limit, mw - 20)
+    if mh > 100:
+        mh_limit = min(mh_limit, mh - 40)
+    try:
+        dialog.minsize(mw_limit, mh_limit)
+    except Exception:
+        pass
 
     # Resolve target parent toplevel
     top = None

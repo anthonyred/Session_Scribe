@@ -17,6 +17,7 @@ import subprocess
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scribe_core import cloud_engine
+from scribe_core.subprocess_utils import run_hidden
 from scribe_core.transcribe_worker import resolve_ffmpeg, extract_audio
 
 def make_dummy_media(ffmpeg_bin: str, output_path: str, duration_sec: int):
@@ -38,7 +39,7 @@ def make_dummy_media(ffmpeg_bin: str, output_path: str, duration_sec: int):
         "-b:a", "64k",
         output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    run_hidden(cmd, check=True, capture_output=True)
 
 def test_clip(profile: cloud_engine.ProviderProfile, api_key: str, clip_path: str, label: str):
     print(f"\n--- Testing {label} ({clip_path}) ---")
