@@ -68,12 +68,23 @@ scribe/
 scratch/
 inspect_*.py
 /test_*.py
+apps/session_scribe/Build/test_*.py
 temp_*.py
 tmp_*
+apps/session_scribe/Build/temp_vault/
+
+# Local-only documentation folder (excluded from git; never uploaded)
+/apps/session_scribe/Docs/
 
 # Local Voice ID Test Bench outputs & generated ground-truth / sheets
+Dev_Bench/
+*_bench/
+truth/
+reports/
 /Dev_Bench/
 /*_bench/
+apps/session_scribe/Build/Dev_Bench/
+apps/session_scribe/Build/*_bench/
 Dev_Bench/truth/
 Dev_Bench/reports/
 *_bench/truth/
