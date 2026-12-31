@@ -47,6 +47,9 @@ def load_ui_settings(custom_path: Optional[str] = None) -> Dict[str, Any]:
         "column_widths": {},
         "quota_mode": "rate_limit",
         "rate_limit_per_min": 40,
+        "recent_events": [],
+        "reopen_last_event": False,
+        "event_model_modes": {},
     }
 
     if os.path.isfile(target_ini):
@@ -75,6 +78,18 @@ def load_ui_settings(custom_path: Optional[str] = None) -> Dict[str, Any]:
                     defaults["quota_mode"] = sec.get("quota_mode", "rate_limit")
                 if "rate_limit_per_min" in sec:
                     defaults["rate_limit_per_min"] = int(sec.get("rate_limit_per_min", "40"))
+                if "recent_events" in sec:
+                    raw_rec = sec.get("recent_events", "[]")
+                    parsed_rec = json.loads(raw_rec)
+                    if isinstance(parsed_rec, list):
+                        defaults["recent_events"] = [str(x) for x in parsed_rec][:8]
+                if "reopen_last_event" in sec:
+                    defaults["reopen_last_event"] = sec.getboolean("reopen_last_event", fallback=False)
+                if "event_model_modes" in sec:
+                    raw_modes = sec.get("event_model_modes", "{}")
+                    parsed_modes = json.loads(raw_modes)
+                    if isinstance(parsed_modes, dict):
+                        defaults["event_model_modes"] = {str(k): str(v) for k, v in parsed_modes.items()}
             return defaults
         except Exception:
             pass
@@ -93,6 +108,13 @@ def save_ui_settings(settings: Dict[str, Any], custom_path: Optional[str] = None
     target_ini = custom_path if (custom_path and custom_path.endswith(".ini")) else default_ini_path()
     os.makedirs(os.path.dirname(os.path.abspath(target_ini)), exist_ok=True)
 
+    recent_list = settings.get("recent_events")
+    if not isinstance(recent_list, list):
+        recent_list = []
+    modes_dict = settings.get("event_model_modes")
+    if not isinstance(modes_dict, dict):
+        modes_dict = {}
+
     config = configparser.ConfigParser()
     config["Display"] = {
         "theme": str(settings.get("theme", "system")),
@@ -105,6 +127,9 @@ def save_ui_settings(settings: Dict[str, Any], custom_path: Optional[str] = None
         "window_maximized": str(bool(settings.get("window_maximized", False))),
         "quota_mode": str(settings.get("quota_mode", "rate_limit")),
         "rate_limit_per_min": str(settings.get("rate_limit_per_min", 40)),
+        "recent_events": json.dumps([str(x) for x in recent_list[:8]]),
+        "reopen_last_event": str(bool(settings.get("reopen_last_event", False))),
+        "event_model_modes": json.dumps({str(k): str(v) for k, v in modes_dict.items()}),
     }
 
     tmp_path = f"{target_ini}.tmp.{os.getpid()}"

@@ -283,6 +283,256 @@ def get_profile_by_id(profile_id: str) -> Optional[ProviderProfile]:
     return DEFAULT_PROFILES.get(profile_id)
 
 
+def resolve_profile_for_model(model_id: str) -> Optional[ProviderProfile]:
+    """
+    Resolve a valid ProviderProfile for any model_registry ID or profile ID.
+    Matches by: exact profile ID -> catalog function_id -> engine_type fallback.
+    Applies optional env / Build\\.env overrides for function_id and endpoint
+    without mutating DEFAULT_PROFILES.
+    """
+    if not model_id:
+        return None
+    base: Optional[ProviderProfile] = DEFAULT_PROFILES.get(model_id)
+    info = None
+    try:
+        from scribe_core import model_registry as _mr
+
+        info = _mr.get_model(model_id)
+    except Exception:
+        info = None
+
+    if base is None and info is not None and info.provider == "nvidia":
+        if info.function_id:
+            for prof in DEFAULT_PROFILES.values():
+                if prof.function_id and prof.function_id == info.function_id:
+                    base = prof
+                    break
+        if base is None:
+            if info.engine_type == "whisper":
+                base = DEFAULT_PROFILES.get("nvidia_whisper")
+            elif info.engine_type == "parakeet":
+                base = DEFAULT_PROFILES.get("nvidia_parakeet")
+
+    if base is None:
+        low = model_id.lower()
+        if "whisper" in low:
+            base = DEFAULT_PROFILES.get("nvidia_whisper")
+        elif "parakeet" in low:
+            base = DEFAULT_PROFILES.get("nvidia_parakeet")
+
+    if base is None:
+        return None
+
+    # Apply optional Build\.env / environment overrides
+    fn_override = ""
+    ep_override = ""
+    try:
+        from scribe_core import model_registry as _mr2
+
+        fn_override = _mr2.get_model_function_id_override(info.id if info else model_id)
+        ep_override = _mr2.get_model_endpoint_override(info.id if info else model_id)
+    except Exception:
+        pass
+
+    if fn_override or ep_override:
+        return ProviderProfile(
+            id=base.id,
+            name=base.name,
+            protocol=base.protocol,
+            endpoint=ep_override or base.endpoint,
+            function_id=fn_override or base.function_id,
+            model_id=base.model_id,
+            language=base.language,
+            supports_boosting=base.supports_boosting,
+            enabled=base.enabled,
+        )
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Per-Model Availability Check & Session Cache
+# ---------------------------------------------------------------------------
+
+UNAVAILABLE_MODEL_MESSAGE = (
+    "This model is not available for your NVIDIA account (it may have been retired). "
+    "Choose another model or use local Whisper."
+)
+
+_AVAIL_LOCK = None
+_MODEL_AVAILABILITY_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _get_avail_lock():
+    global _AVAIL_LOCK
+    if _AVAIL_LOCK is None:
+        import threading
+
+        _AVAIL_LOCK = threading.Lock()
+    return _AVAIL_LOCK
+
+
+def clear_model_availability_cache() -> None:
+    with _get_avail_lock():
+        _MODEL_AVAILABILITY_CACHE.clear()
+
+
+def get_cached_model_availability(model_id: str) -> Optional[Dict[str, Any]]:
+    with _get_avail_lock():
+        rec = _MODEL_AVAILABILITY_CACHE.get(model_id)
+        return dict(rec) if rec is not None else None
+
+
+def check_model_availability(
+    model_id: str,
+    api_key: Optional[str] = None,
+    force: bool = False,
+    tester: Optional[Callable[[str, ProviderProfile], Tuple[bool, str]]] = None,
+) -> Dict[str, Any]:
+    """
+    Check whether *model_id* is available for the current NVIDIA account.
+    Returns:
+      {
+        "model_id": str,
+        "status": "available" | "unavailable" | "unknown",
+        "label": "Available" | "Not available for your account" | "Unknown",
+        "error_class": str,
+        "reason": str,
+      }
+    Caches results for the session unless force=True.
+    """
+    from scribe_core import model_registry as _mr
+
+    info = _mr.get_model(model_id)
+    if info is None:
+        return {
+            "model_id": model_id,
+            "status": "unavailable",
+            "label": "Not available for your account",
+            "error_class": "unknown_model",
+            "reason": f"Unknown model '{model_id}'.",
+        }
+    if info.is_retired:
+        return {
+            "model_id": model_id,
+            "status": "unavailable",
+            "label": "Retired",
+            "error_class": "retired",
+            "reason": info.retired_note or "This model has been retired by NVIDIA.",
+        }
+    if info.provider == "local":
+        return {
+            "model_id": model_id,
+            "status": "available",
+            "label": "Available",
+            "error_class": "",
+            "reason": "Runs locally on this PC (nothing sent to cloud).",
+        }
+    if info.is_disabled_template or not info.is_active:
+        return {
+            "model_id": model_id,
+            "status": "unknown",
+            "label": "Coming soon",
+            "error_class": "template",
+            "reason": info.rate_limit_note or "Preview template — not yet enabled.",
+        }
+
+    if not force:
+        cached = get_cached_model_availability(model_id)
+        if cached is not None:
+            return cached
+
+    key = api_key if api_key is not None else get_nvidia_api_key()
+    if not key:
+        rec = {
+            "model_id": model_id,
+            "status": "unavailable",
+            "label": "Not available for your account",
+            "error_class": FAILOVER_KEY_NOT_FOUND,
+            "reason": "NVIDIA_API_KEY not configured in environment or Build\\.env.",
+        }
+        with _get_avail_lock():
+            _MODEL_AVAILABILITY_CACHE[model_id] = rec
+        return dict(rec)
+
+    prof = resolve_profile_for_model(model_id)
+    if prof is None:
+        rec = {
+            "model_id": model_id,
+            "status": "unavailable",
+            "label": "Not available for your account",
+            "error_class": FAILOVER_FUNCTION_NOT_FOUND,
+            "reason": UNAVAILABLE_MODEL_MESSAGE,
+        }
+        with _get_avail_lock():
+            _MODEL_AVAILABILITY_CACHE[model_id] = rec
+        return dict(rec)
+
+    fn = tester or test_riva_connection
+    ok, msg = fn(key, prof)
+    if ok:
+        rec = {
+            "model_id": model_id,
+            "status": "available",
+            "label": "Available",
+            "error_class": "",
+            "reason": "Verified with your NVIDIA account.",
+        }
+    else:
+        err_cls, _is_ret = classify_cloud_error(Exception(msg), msg)
+        if err_cls == FAILOVER_FUNCTION_NOT_FOUND:
+            rec = {
+                "model_id": model_id,
+                "status": "unavailable",
+                "label": "Not available for your account",
+                "error_class": FAILOVER_FUNCTION_NOT_FOUND,
+                "reason": UNAVAILABLE_MODEL_MESSAGE,
+            }
+        elif err_cls in (FAILOVER_AUTH, FAILOVER_KEY_NOT_FOUND):
+            rec = {
+                "model_id": model_id,
+                "status": "unavailable",
+                "label": "Not available for your account",
+                "error_class": err_cls,
+                "reason": "Authorisation failed — check NVIDIA_API_KEY in Build\\.env.",
+            }
+        else:
+            rec = {
+                "model_id": model_id,
+                "status": "unknown",
+                "label": "Unknown",
+                "error_class": err_cls,
+                "reason": f"Could not verify availability ({err_cls}). You can retry 'Check models'.",
+            }
+    with _get_avail_lock():
+        _MODEL_AVAILABILITY_CACHE[model_id] = rec
+    return dict(rec)
+
+
+def select_best_available_model(
+    models: List[Any],
+    availability_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[str]:
+    """
+    Pick the best available model ID: never selects retired, template, or unavailable models.
+    Preference order: local whisper-large-v3-turbo -> whisper-medium -> any available model.
+    """
+    amap = availability_map or {}
+    eligible = []
+    for m in models:
+        if getattr(m, "is_retired", False) or getattr(m, "is_disabled_template", False) or not getattr(m, "is_active", True):
+            continue
+        av = amap.get(m.id, {})
+        if av.get("status") == "unavailable":
+            continue
+        eligible.append(m.id)
+    if not eligible:
+        return None
+    for pref in ("whisper-large-v3-turbo", "whisper-medium", "nvidia/parakeet-tdt-0.6b-v2", "whisper-small"):
+        if pref in eligible:
+            return pref
+    return eligible[0]
+
+
 # ---------------------------------------------------------------------------
 # API Key Management & Language Mapping
 # ---------------------------------------------------------------------------
@@ -695,14 +945,28 @@ def transcribe_audio_chunk_riva(
         except ImportError as e:
             raise CloudTranscriptionError(f"nvidia-riva-client package not available: {e}")
 
-    auth = riva_client.Auth(
-        uri=profile.endpoint,
-        use_ssl=True,
-        metadata_args=[
-            ["function-id", profile.function_id],
-            ["authorization", f"Bearer {api_key}"],
-        ],
-    )
+    try:
+        auth = riva_client.Auth(
+            uri=profile.endpoint,
+            use_ssl=True,
+            metadata_args=[
+                ["function-id", profile.function_id],
+                ["authorization", f"Bearer {api_key}"],
+            ],
+            options=[
+                ("grpc.max_send_message_length", 50 * 1024 * 1024),
+                ("grpc.max_receive_message_length", 50 * 1024 * 1024),
+            ],
+        )
+    except TypeError:
+        auth = riva_client.Auth(
+            uri=profile.endpoint,
+            use_ssl=True,
+            metadata_args=[
+                ["function-id", profile.function_id],
+                ["authorization", f"Bearer {api_key}"],
+            ],
+        )
     asr_client = riva_client.ASRService(auth)
 
     lang_code = map_language_for_profile(profile.language, profile.id)
@@ -724,10 +988,10 @@ def transcribe_audio_chunk_riva(
             boosted_lm_score=10.0,
         )
 
-    # Scaled timeout: default max(15.0, audio_duration * 2.0)
+    # Scaled timeout: at least 120.0 s to tolerate NVIDIA worker cold starts
     if timeout_sec is None:
         audio_dur = len(audio_bytes) / 32000.0  # 16kHz mono 16-bit PCM = 32,000 bytes/sec
-        timeout_sec = max(15.0, round(audio_dur * 2.0, 1))
+        timeout_sec = max(120.0, round(audio_dur * 2.0, 1))
 
     # Retries for timeouts / transient errors
     max_retries = 3
@@ -822,16 +1086,272 @@ def transcribe_audio_chunk_riva(
     )
 
 
+def plan_cloud_chunks(
+    wav_path: str,
+    max_request_seconds: Optional[float] = None,
+    safety_margin_sec: float = 10.0,
+    silence_search_window_sec: float = 10.0,
+) -> List[Tuple[float, float]]:
+    """
+    Plan chunk boundaries [(start_sec, end_sec), ...] guaranteed to stay within
+    max_request_seconds. Clips <= max_request_seconds (or when limit is None)
+    return a single slice [(0.0, dur)] unchanged.
+    """
+    dur = get_wav_duration_seconds(wav_path)
+    if dur <= 0.0:
+        return []
+    if max_request_seconds is None or dur <= float(max_request_seconds):
+        return [(0.0, float(round(dur, 3)))]
+
+    limit = float(max_request_seconds)
+    target = max(10.0, limit - max(0.0, float(safety_margin_sec)))
+    win = max(0.0, min(float(silence_search_window_sec), limit - target))
+    raw = find_silence_split_points(
+        wav_path,
+        target_chunk_sec=target,
+        search_window_sec=win,
+    )
+    # Hard safety clamp: guarantee NO chunk exceeds max_request_seconds
+    clamped: List[Tuple[float, float]] = []
+    for s, e in raw:
+        cur = float(s)
+        while e - cur > limit + 1e-3:
+            nxt = round(cur + target, 3)
+            clamped.append((round(cur, 3), nxt))
+            cur = max(0.0, nxt - 1.0)
+        if e > cur + 0.01:
+            clamped.append((round(cur, 3), round(float(e), 3)))
+    return clamped
+
+
+def dedupe_overlap_words(
+    existing_words: List[WordInfo],
+    new_words: List[WordInfo],
+    overlap_start_sec: float,
+    overlap_end_sec: float,
+) -> List[WordInfo]:
+    """
+    Remove duplicate words falling inside a hard-cut overlap window [overlap_start, overlap_end]
+    while preserving strictly monotonic non-decreasing timestamps.
+    """
+    if not existing_words or not new_words:
+        return list(new_words)
+
+    def _norm(w: str) -> str:
+        return "".join(ch for ch in (w or "").lower() if ch.isalnum())
+
+    prev_tail = [
+        (w.start_time, _norm(w.word))
+        for w in existing_words
+        if w.end_time >= overlap_start_sec - 0.25
+    ]
+    last_end = existing_words[-1].end_time
+    kept: List[WordInfo] = []
+    for nw in new_words:
+        n_txt = _norm(nw.word)
+        in_overlap = nw.start_time <= overlap_end_sec + 0.25
+        is_dup = False
+        if in_overlap and n_txt:
+            for p_start, p_txt in prev_tail:
+                if p_txt == n_txt and abs(nw.start_time - p_start) <= 0.65:
+                    is_dup = True
+                    break
+        if is_dup:
+            continue
+        if nw.start_time < last_end:
+            if nw.end_time <= last_end:
+                continue
+            nw = WordInfo(word=nw.word, start_time=round(last_end, 3), end_time=round(nw.end_time, 3))
+        kept.append(nw)
+        last_end = max(last_end, nw.end_time)
+    return kept
+
+
+def transcribe_cloud_clip_chunked(
+    wav_path: str,
+    profile: ProviderProfile,
+    api_key: str,
+    work_dir: str,
+    ffmpeg_bin: str,
+    max_request_seconds: Optional[float] = 120.0,
+    max_request_bytes: Optional[int] = 3_900_000,
+    glossary_terms: Optional[List[str]] = None,
+    resume_state_path: Optional[str] = None,
+    chunk_caller: Optional[Callable[..., List[WordInfo]]] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Transcribe a WAV file via cloud Riva with automatic silence-aware chunking,
+    hard-cut 1 s overlap dedupe, per-chunk progress, and resume on failure.
+    Returns dict: {"words": List[WordInfo], "segments": List[dict], "chunks": int,
+                   "uploaded_bytes": int, "requests_count": int, "resumed_chunks": int}.
+    """
+    chunks = plan_cloud_chunks(wav_path, max_request_seconds=max_request_seconds)
+    if not chunks:
+        return {"words": [], "segments": [], "chunks": 0, "uploaded_bytes": 0, "requests_count": 0, "resumed_chunks": 0}
+
+    cached: Dict[str, Dict[str, Any]] = {}
+    if resume_state_path and os.path.isfile(resume_state_path):
+        try:
+            with open(resume_state_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                cached = loaded
+        except Exception:
+            cached = {}
+
+    caller = chunk_caller or transcribe_audio_chunk_riva
+    total = len(chunks)
+    merged_words: List[WordInfo] = []
+    uploaded_bytes = 0
+    requests_count = 0
+    resumed_chunks = 0
+    prev_end = 0.0
+    stem = os.path.splitext(os.path.basename(wav_path))[0]
+
+    for idx, (c_start, c_end) in enumerate(chunks, start=1):
+        key = f"{idx}:{c_start:.3f}:{c_end:.3f}"
+        chunk_words: List[WordInfo]
+
+        if key in cached and isinstance(cached[key].get("words"), list):
+            chunk_words = [
+                WordInfo(
+                    word=str(w["word"]),
+                    start_time=float(w["start_time"]),
+                    end_time=float(w["end_time"]),
+                )
+                for w in cached[key]["words"]
+            ]
+            resumed_chunks += 1
+            if progress_callback:
+                progress_callback({
+                    "stage": "transcribing",
+                    "chunk_index": idx,
+                    "chunk_total": total,
+                    "percent": 10.0 + round(80.0 * (idx / total), 1),
+                    "message": f"Resumed cached chunk {idx}/{total} ({c_start:.1f}s–{c_end:.1f}s)",
+                })
+        else:
+            if progress_callback:
+                progress_callback({
+                    "stage": "transcribing",
+                    "chunk_index": idx,
+                    "chunk_total": total,
+                    "percent": 10.0 + round(80.0 * ((idx - 1) / total), 1),
+                    "message": f"Transcribing chunk {idx}/{total} ({c_start:.1f}s–{c_end:.1f}s)...",
+                })
+            chunk_wav = os.path.join(work_dir, f"{stem}_chunk_{idx}.wav")
+            try:
+                extract_audio_chunk(ffmpeg_bin, wav_path, chunk_wav, start_sec=c_start, end_sec=c_end)
+                with open(chunk_wav, "rb") as fh:
+                    c_bytes = fh.read()
+                if max_request_bytes and len(c_bytes) > max_request_bytes:
+                    raise CloudTranscriptionError(
+                        f"Chunk {idx}/{total} exceeds max payload ({len(c_bytes)} > {max_request_bytes} bytes)."
+                    )
+                uploaded_bytes += len(c_bytes)
+                requests_count += 1
+                raw_words = caller(
+                    audio_bytes=c_bytes,
+                    profile=profile,
+                    api_key=api_key,
+                    glossary_terms=glossary_terms,
+                )
+                chunk_words = []
+                for w in raw_words:
+                    if isinstance(w, dict):
+                        w_txt = w.get("word", "")
+                        w_s = float(w.get("start_time", w.get("start", 0.0)))
+                        w_e = float(w.get("end_time", w.get("end", w_s)))
+                    else:
+                        w_txt = w.word
+                        w_s = float(w.start_time)
+                        w_e = float(w.end_time)
+                    chunk_words.append(
+                        WordInfo(
+                            word=w_txt,
+                            start_time=round(w_s + c_start, 3),
+                            end_time=round(w_e + c_start, 3),
+                        )
+                    )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Chunk {idx}/{total} ({c_start:.1f}s–{c_end:.1f}s) failed: {exc}"
+                ) from exc
+            finally:
+                if os.path.exists(chunk_wav):
+                    try:
+                        os.remove(chunk_wav)
+                    except OSError:
+                        pass
+
+            if resume_state_path:
+                cached[key] = {
+                    "start": c_start,
+                    "end": c_end,
+                    "words": [
+                        {"word": w.word, "start_time": w.start_time, "end_time": w.end_time}
+                        for w in chunk_words
+                    ],
+                }
+                os.makedirs(os.path.dirname(resume_state_path), exist_ok=True)
+                tmp_r = resume_state_path + ".tmp"
+                with open(tmp_r, "w", encoding="utf-8") as fh:
+                    json.dump(cached, fh)
+                os.replace(tmp_r, resume_state_path)
+
+        if idx > 1 and c_start < prev_end - 0.01:
+            chunk_words = dedupe_overlap_words(merged_words, chunk_words, c_start, prev_end)
+        elif merged_words:
+            last_end = merged_words[-1].end_time
+            normed: List[WordInfo] = []
+            for w in chunk_words:
+                if w.start_time < last_end:
+                    if w.end_time <= last_end:
+                        continue
+                    w = WordInfo(word=w.word, start_time=round(last_end, 3), end_time=round(w.end_time, 3))
+                normed.append(w)
+                last_end = max(last_end, w.end_time)
+            chunk_words = normed
+
+        merged_words.extend(chunk_words)
+        prev_end = max(prev_end, c_end)
+
+    # Clear resume cache once all chunks completed cleanly
+    if resume_state_path and os.path.isfile(resume_state_path):
+        try:
+            os.remove(resume_state_path)
+        except OSError:
+            pass
+
+    segments = build_segments_from_words(merged_words)
+    return {
+        "words": merged_words,
+        "segments": segments,
+        "chunks": total,
+        "uploaded_bytes": uploaded_bytes,
+        "requests_count": requests_count,
+        "resumed_chunks": resumed_chunks,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Diagnostics & Probe Helpers
 # ---------------------------------------------------------------------------
 
-def test_riva_connection(api_key: str, profile: ProviderProfile) -> Tuple[bool, str]:
-    """Test authentication and RPC readiness for given profile."""
+def test_riva_connection(
+    api_key: str,
+    profile: ProviderProfile,
+    riva_client_module: Any = None,
+    timeout_sec: float = 120.0,
+) -> Tuple[bool, str]:
+    """Test authentication and RPC readiness for given profile (120 s cold-start deadline)."""
     if not api_key:
         return False, "API key is empty."
     try:
-        import riva.client as rcli
+        rcli = riva_client_module
+        if rcli is None:
+            import riva.client as rcli
         auth = rcli.Auth(
             uri=profile.endpoint,
             use_ssl=True,
@@ -850,7 +1370,10 @@ def test_riva_connection(api_key: str, profile: ProviderProfile) -> Tuple[bool, 
             language_code=profile.language,
             max_alternatives=1,
         )
-        client.offline_recognize(audio, cfg)
+        try:
+            client.offline_recognize(audio, cfg, timeout=timeout_sec)
+        except TypeError:
+            client.offline_recognize(audio, cfg)
         return True, f"Successfully connected to {profile.name} via gRPC."
     except Exception as exc:
         err = str(exc)

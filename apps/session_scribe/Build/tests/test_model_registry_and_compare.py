@@ -41,10 +41,14 @@ class TestModelRegistry(unittest.TestCase):
             self.assertEqual(m.cost_per_minute_usd, 0.0)
 
     def test_cloud_models_and_nemotron_template(self):
-        cloud_models = model_registry.get_cloud_models(include_templates=True)
+        # Retired legacy model (nvidia/parakeet-ctc-1.1b) must be hidden from active pickers
+        active_cloud_ids = [m.id for m in model_registry.get_cloud_models(include_templates=True)]
+        self.assertNotIn("nvidia/parakeet-ctc-1.1b", active_cloud_ids)
+        # Still readable with include_retired=True for historical transcripts
+        cloud_models = model_registry.get_cloud_models(include_templates=True, include_retired=True)
         c_dict = {m.id: m for m in cloud_models}
         self.assertIn("nvidia/parakeet-ctc-1.1b", c_dict)
-        self.assertTrue(c_dict["nvidia/parakeet-ctc-1.1b"].is_active)
+        self.assertTrue(c_dict["nvidia/parakeet-ctc-1.1b"].is_retired)
         self.assertFalse(c_dict["nvidia/parakeet-ctc-1.1b"].is_disabled_template)
 
         self.assertIn("openai/whisper-large-v3", c_dict)
@@ -289,6 +293,10 @@ class TestStage3CompareIntegration(unittest.TestCase):
 
     def tearDown(self):
         try:
+            self.vault.close()
+        except Exception:
+            pass
+        try:
             self.root.destroy()
         except Exception:
             pass
@@ -306,9 +314,9 @@ class TestStage3CompareIntegration(unittest.TestCase):
         )
         self.root.update()
 
-        # Check default mode & model
+        # Check default mode & model (best available local cached model)
         self.assertEqual(dlg.mode_var.get(), "compare")
-        self.assertEqual(dlg.model_var.get(), "whisper-medium")
+        self.assertEqual(dlg.model_var.get(), "whisper-large-v3-turbo")
         self.assertIn("Estimated Time:", dlg.est_info_var.get())
 
         # Select Nemotron -> disabled
@@ -316,8 +324,13 @@ class TestStage3CompareIntegration(unittest.TestCase):
         dlg._update_estimates()
         self.assertEqual(str(dlg.btn_start["state"]), str(tk.DISABLED))
 
-        # Select Parakeet -> enabled, cost shown
+        # Legacy retired Parakeet CTC 1.1B -> disabled & hidden from picker
         dlg.model_var.set("nvidia/parakeet-ctc-1.1b")
+        dlg._update_estimates()
+        self.assertEqual(str(dlg.btn_start["state"]), str(tk.DISABLED))
+
+        # Active Parakeet TDT 0.6B v2 -> enabled, cost shown
+        dlg.model_var.set("nvidia/parakeet-tdt-0.6b-v2")
         dlg._update_estimates()
         self.assertEqual(str(dlg.btn_start["state"]), str(tk.NORMAL))
         self.assertIn("Cost: $", dlg.est_info_var.get())

@@ -106,6 +106,7 @@ def write_clip(
     failover_time_sec: Optional[float] = None,
     diarization_time_sec: Optional[float] = None,
     identification_time_sec: Optional[float] = None,
+    cost_usd: Optional[float] = None,
 ) -> None:
     """Upsert one clip's settings into the state file, atomically."""
     data = _load_raw(state_path)
@@ -152,6 +153,11 @@ def write_clip(
         clip_rec["identification_time_sec"] = round(float(identification_time_sec), 2)
     elif "identification_time_sec" in existing:
         clip_rec["identification_time_sec"] = existing["identification_time_sec"]
+
+    if cost_usd is not None:
+        clip_rec["cost_usd"] = round(float(cost_usd), 6)
+    elif "cost_usd" in existing:
+        clip_rec["cost_usd"] = existing["cost_usd"]
 
     data["clips"][stem] = clip_rec
     # Clear any mid-clip checkpoint once completed

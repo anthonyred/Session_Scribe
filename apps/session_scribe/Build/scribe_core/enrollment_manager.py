@@ -19,6 +19,7 @@ Core Requirements & Invariants:
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
@@ -39,10 +40,60 @@ from scribe_core.voice_quality_checker import evaluate_sample_quality, QualityCh
 logger = logging.getLogger("scribe_core.enrollment")
 
 MIN_ENROLLMENT_SAMPLES = 3
-MAX_ENROLLMENT_SAMPLES = 5
+MAX_ENROLLMENT_SAMPLES = 5  # Initial enrolment cap (3-5 samples)
+SOFT_MAX_SAMPLES_PER_PERSON = 10  # Soft limit when adding samples to an existing person (warn, don't block)
+HARD_MAX_SAMPLES_PER_PERSON = 25  # Safety hard ceiling to bound Zone 2 storage & re-embedding cost
+RECENCY_HALF_LIFE_DAYS = 730.0  # Gentle 2-year half-life for profiles with > 5 samples
 
 CROSS_SAMPLE_CONSISTENCY_THRESHOLD = 0.65
 DUPLICATE_PROFILE_SIMILARITY_THRESHOLD = 0.82
+
+
+def _encode_emb_b64(emb: np.ndarray) -> str:
+    return base64.b64encode(np.asarray(emb, dtype=np.float32).tobytes()).decode("ascii")
+
+
+def _decode_emb_b64(b64: str) -> Optional[np.ndarray]:
+    try:
+        raw = base64.b64decode(b64.encode("ascii"))
+        return np.frombuffer(raw, dtype=np.float32).copy()
+    except Exception:
+        return None
+
+
+def compute_profile_centroid(
+    embeddings: List[np.ndarray],
+    timestamps_utc: Optional[List[str]] = None,
+) -> np.ndarray:
+    """
+    Computes the normalized centroid embedding for a speaker profile.
+    - For profiles with <= 5 samples (or when timestamps are omitted):
+      plain unweighted normalized sum (bit-for-bit identical to legacy behaviour).
+    - For profiles with > 5 samples and timestamps:
+      gentle exponential recency-weighted normalized sum (2-year half-life,
+      weights clamped to [0.6, 1.0]) so recent voice drift is tracked without
+      letting a single noisy clip dominate older anchors.
+    """
+    if not embeddings:
+        return np.zeros(0, dtype=np.float32)
+    arrs = [np.asarray(e, dtype=np.float32) for e in embeddings]
+    if len(arrs) <= MAX_ENROLLMENT_SAMPLES or not timestamps_utc or len(timestamps_utc) != len(arrs):
+        sum_emb = np.sum(arrs, axis=0)
+    else:
+        parsed: List[float] = []
+        for ts in timestamps_utc:
+            try:
+                parsed.append(datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp())
+            except Exception:
+                parsed.append(0.0)
+        newest = max(parsed) if parsed else 0.0
+        sum_emb = np.zeros_like(arrs[0], dtype=np.float32)
+        for vec, ts_val in zip(arrs, parsed):
+            age_days = max(0.0, (newest - ts_val) / 86400.0) if (newest > 0.0 and ts_val > 0.0) else 0.0
+            weight = max(0.6, min(1.0, 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)))
+            sum_emb = sum_emb + vec * np.float32(weight)
+    norm = float(np.linalg.norm(sum_emb))
+    return (sum_emb / norm).astype(np.float32) if norm > 1e-9 else sum_emb.astype(np.float32)
 
 
 def compute_cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
@@ -69,6 +120,9 @@ class PendingSample:
     is_borderline_accepted: bool = False
     is_inconsistent: bool = False
     consistency_similarity: float = 1.0
+    event_name: str = ""
+    note: str = ""
+    date_added_utc: str = ""
 
 
 @dataclass
@@ -82,6 +136,9 @@ class EnrollmentSession:
     notes: Optional[str] = None
     samples: List[PendingSample] = field(default_factory=list)
     duplicate_warning: Optional[str] = None
+    existing_spk_id: Optional[str] = None
+    event_name: str = ""
+    soft_limit_warning: Optional[str] = None
 
     @property
     def approved_sample_count(self) -> int:
@@ -403,15 +460,15 @@ class EnrollmentManager:
         spk_id = session.spk_id
 
         try:
-            # 1. Compute combined normalized centroid embedding
+            # 1. Compute combined normalized centroid embedding (identical to legacy for <= 5 samples)
             all_embs = [s.embedding for s in approved_samples]
-            sum_emb = np.sum(all_embs, axis=0)
-            norm = float(np.linalg.norm(sum_emb))
-            combined_emb = (sum_emb / norm).astype(np.float32) if norm > 1e-9 else sum_emb.astype(np.float32)
+            combined_emb = compute_profile_centroid(all_embs)
             combined_bytes = combined_emb.tobytes()
 
+            now_utc = datetime.now(timezone.utc).isoformat()
             sample_names = [s.sample_name for s in approved_samples]
             sample_sources = []
+            sample_embs_b64 = []
             for s in approved_samples:
                 dur_s = (
                     round(len(s.audio_data) / 16000.0, 3)
@@ -429,7 +486,13 @@ class EnrollmentManager:
                     "source_file": src_path,
                     "source_name": os.path.basename(src_path) if src_path else "",
                     "time_range": tr,
+                    "date_added_utc": s.date_added_utc or now_utc,
+                    "quality_class": str(getattr(s.quality_report, "verdict", "")),
+                    "snr_db": round(float(getattr(s.quality_report, "snr_db", 0.0)), 2),
+                    "event_name": s.event_name or session.event_name or "",
+                    "note": s.note or "",
                 })
+                sample_embs_b64.append(_encode_emb_b64(s.embedding))
 
             # 2. Write Encrypted Reference WAVs to Biometric Zone (Zone 2)
             for s in approved_samples:
@@ -449,6 +512,10 @@ class EnrollmentManager:
                 model_version=model_ver,
                 model_revision=model_rev,
                 sample_sources=sample_sources,
+            )
+            self.storage.update_biometric_record(
+                spk_id,
+                updates={"sample_embeddings_b64": sample_embs_b64},
             )
 
             # 4. Write Identity Record to Identity Zone (Zone 1)
@@ -594,3 +661,234 @@ class EnrollmentManager:
             )
 
         return re_embedded_count, f"Successfully re-embedded {re_embedded_count} profiles."
+
+    def start_add_samples_session(
+        self,
+        spk_id: str,
+        event_name: str = "",
+        notes: str = "",
+    ) -> EnrollmentSession:
+        """
+        Starts an additive session for adding new voice samples to an existing enrolled person.
+        Requires the Voice Vault to be unlocked. Does NOT require TOTP or quarantine.
+        """
+        if not self.vault.is_unlocked():
+            raise PermissionError("Voice Vault must be unlocked to add samples to an existing profile.")
+        full_name = self.storage.resolve_speaker_name(spk_id) or spk_id
+        try:
+            id_rec = self.storage.read_identity_record(spk_id)
+            roles = id_rec.get("roles", ["Speaker"])
+        except Exception:
+            roles = ["Speaker"]
+        now_utc = datetime.now(timezone.utc).isoformat()
+        return EnrollmentSession(
+            spk_id=spk_id,
+            full_name=full_name,
+            roles=roles,
+            consent_noted=True,
+            consent_date_utc=now_utc,
+            notes=notes or None,
+            existing_spk_id=spk_id,
+            event_name=event_name,
+        )
+
+    def _load_existing_profile_embeddings(self, spk_id: str) -> Tuple[Dict[str, Any], List[np.ndarray], np.ndarray]:
+        """Reads encrypted Zone 2 metadata, per-sample embeddings (fallback to centroid), and centroid."""
+        meta, emb_bytes = self.storage.read_biometric_record(spk_id)
+        centroid = np.frombuffer(emb_bytes, dtype=np.float32).copy()
+        per_sample: List[np.ndarray] = []
+        raw_list = meta.get("sample_embeddings_b64") or []
+        for item in raw_list:
+            vec = _decode_emb_b64(str(item))
+            if vec is not None and len(vec) == len(centroid):
+                per_sample.append(vec)
+        if not per_sample and centroid.size > 0:
+            per_sample = [centroid]
+        return meta, per_sample, centroid
+
+    def evaluate_sample_against_profile(self, spk_id: str, new_emb: np.ndarray) -> Dict[str, Any]:
+        """
+        Compares a candidate sample embedding against an existing person's enrolled samples.
+        - Warns clearly if similarity < 0.65 (looks like a different speaker).
+        - Warns if similarity >= 0.82 (potential duplicate of an already-enrolled clip).
+        """
+        _meta, existing_embs, centroid = self._load_existing_profile_embeddings(spk_id)
+        c_sim = compute_cosine_similarity(new_emb, centroid) if centroid.size == len(new_emb) else 0.0
+        sims = [compute_cosine_similarity(new_emb, e) for e in existing_embs if len(e) == len(new_emb)]
+        max_sim = max(sims) if sims else c_sim
+        min_sim = min(sims) if sims else c_sim
+        return {
+            "centroid_similarity": round(c_sim, 4),
+            "max_sample_similarity": round(max_sim, 4),
+            "min_sample_similarity": round(min_sim, 4),
+            "is_different_speaker": bool(c_sim < CROSS_SAMPLE_CONSISTENCY_THRESHOLD),
+            "is_duplicate": bool(max_sim >= DUPLICATE_PROFILE_SIMILARITY_THRESHOLD),
+        }
+
+    def add_samples_to_profile(
+        self,
+        spk_id: str,
+        approved_samples: List[PendingSample],
+        event_name: str = "",
+        note: str = "",
+        confirm_different_speaker: bool = False,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Appends approved samples to an existing Vault v2 profile (additive only).
+        - Requires unlocked vault.
+        - NO TOTP and NO quarantine delay (TOTP stays for delete/replace/modify).
+        - Soft limit: 10 samples/person (warns above 10, does not block).
+        - Hard maximum: 25 samples/person (blocks above 25).
+        - Safety check: warns if cosine < 0.65 (requires confirm_different_speaker=True to commit).
+        - Duplicate check: warns if cosine >= 0.82 against existing samples (does not block).
+        - Audit entry 'SAMPLES_ADDED' records counts ONLY (no names, no embeddings).
+        """
+        info: Dict[str, Any] = {
+            "previous_count": 0,
+            "added_count": 0,
+            "new_total": 0,
+            "soft_limit_warning": None,
+            "different_speaker_warnings": [],
+            "duplicate_warnings": [],
+        }
+        if not self.vault.is_unlocked():
+            return False, "Voice Vault must be unlocked to add samples.", info
+
+        to_add = [s for s in approved_samples if s.approved_by_user]
+        if not to_add:
+            return False, "No explicitly approved samples to add.", info
+
+        try:
+            meta, existing_embs, centroid = self._load_existing_profile_embeddings(spk_id)
+        except Exception as exc:
+            return False, f"Could not load existing profile: {exc}", info
+
+        existing_names = list(meta.get("sample_names", []))
+        existing_sources = list(meta.get("sample_sources", []))
+        prev_count = len(existing_names)
+        new_total = prev_count + len(to_add)
+        info["previous_count"] = prev_count
+        info["new_total"] = new_total
+
+        if new_total > HARD_MAX_SAMPLES_PER_PERSON:
+            return (
+                False,
+                f"Hard maximum of {HARD_MAX_SAMPLES_PER_PERSON} samples per person exceeded "
+                f"(existing: {prev_count}, adding: {len(to_add)}).",
+                info,
+            )
+
+        diff_warns: List[str] = []
+        dup_warns: List[str] = []
+        for s in to_add:
+            cmp_res = self.evaluate_sample_against_profile(spk_id, s.embedding)
+            if cmp_res["is_different_speaker"]:
+                diff_warns.append(
+                    f"Sample #{s.sample_index} looks like a DIFFERENT speaker "
+                    f"(cosine {cmp_res['centroid_similarity']:.2f} < {CROSS_SAMPLE_CONSISTENCY_THRESHOLD:.2f})."
+                )
+            if cmp_res["is_duplicate"]:
+                dup_warns.append(
+                    f"Sample #{s.sample_index} closely matches an existing sample "
+                    f"(cosine {cmp_res['max_sample_similarity']:.2f} >= {DUPLICATE_PROFILE_SIMILARITY_THRESHOLD:.2f})."
+                )
+
+        info["different_speaker_warnings"] = diff_warns
+        info["duplicate_warnings"] = dup_warns
+        if diff_warns and not confirm_different_speaker:
+            return (
+                False,
+                " ".join(diff_warns) + " Confirm explicitly only if you are certain this is the same person.",
+                info,
+            )
+
+        if new_total > SOFT_MAX_SAMPLES_PER_PERSON:
+            info["soft_limit_warning"] = (
+                f"Profile now has {new_total} samples (above soft limit of {SOFT_MAX_SAMPLES_PER_PERSON}; "
+                f"hard maximum is {HARD_MAX_SAMPLES_PER_PERSON})."
+            )
+
+        now_utc = datetime.now(timezone.utc).isoformat()
+        next_idx = prev_count + 1
+        new_embs = list(existing_embs)
+        existing_timestamps = [
+            str(src.get("date_added_utc") or meta.get("created_utc") or now_utc)
+            for src in existing_sources
+        ]
+        # Pad timestamps if legacy profile had fewer source records than embeddings
+        while len(existing_timestamps) < len(existing_embs):
+            existing_timestamps.append(str(meta.get("created_utc") or now_utc))
+        new_timestamps = list(existing_timestamps)
+
+        for s in to_add:
+            s_name = f"sample_{next_idx}"
+            next_idx += 1
+            if s.wav_bytes:
+                self.storage.save_sample_audio(spk_id, s_name, s.wav_bytes)
+            existing_names.append(s_name)
+            dur_s = (
+                round(len(s.audio_data) / 16000.0, 3)
+                if len(s.audio_data) > 0
+                else round(float(getattr(s.quality_report, "duration_sec", 0.0)), 3)
+            )
+            tr = (
+                [round(float(s.time_range[0]), 3), round(float(s.time_range[1]), 3)]
+                if s.time_range is not None
+                else [0.0, dur_s]
+            )
+            src_path = os.path.abspath(s.source_path) if s.source_path else ""
+            existing_sources.append({
+                "sample_name": s_name,
+                "source_file": src_path,
+                "source_name": os.path.basename(src_path) if src_path else "",
+                "time_range": tr,
+                "date_added_utc": s.date_added_utc or now_utc,
+                "quality_class": str(getattr(s.quality_report, "verdict", "")),
+                "snr_db": round(float(getattr(s.quality_report, "snr_db", 0.0)), 2),
+                "event_name": s.event_name or event_name or "",
+                "note": s.note or note or "",
+            })
+            new_embs.append(np.asarray(s.embedding, dtype=np.float32))
+            new_timestamps.append(s.date_added_utc or now_utc)
+
+        updated_centroid = compute_profile_centroid(new_embs, timestamps_utc=new_timestamps)
+        self.storage.update_biometric_record(
+            spk_id,
+            updates={
+                "sample_names": existing_names,
+                "sample_count": len(existing_names),
+                "sample_sources": existing_sources,
+                "sample_embeddings_b64": [_encode_emb_b64(e) for e in new_embs],
+                "matching_mode": "centroid_recency_weighted" if len(new_embs) > MAX_ENROLLMENT_SAMPLES else "centroid_uniform",
+                "dimension": int(len(updated_centroid)),
+            },
+            new_embedding_bytes=updated_centroid.tobytes(),
+        )
+
+        # Audit log: counts ONLY (no names, no embeddings)
+        master_key = self.vault.get_master_key_bytes()
+        if master_key:
+            audit_log = self.vault.get_audit_log()
+            audit_key = audit_log.derive_audit_key(master_key)
+            audit_log.append_entry(
+                audit_key=audit_key,
+                action="SAMPLES_ADDED",
+                target_id=spk_id,
+                details={
+                    "added_count": len(to_add),
+                    "previous_count": prev_count,
+                    "new_total": len(existing_names),
+                    "soft_limit_exceeded": bool(len(existing_names) > SOFT_MAX_SAMPLES_PER_PERSON),
+                    "different_speaker_override": bool(diff_warns and confirm_different_speaker),
+                },
+            )
+
+        for s in to_add:
+            s.wav_bytes = b""
+            s.audio_data = np.zeros(0, dtype=np.float32)
+
+        info["added_count"] = len(to_add)
+        msg = f"Added {len(to_add)} sample(s) to profile (total: {len(existing_names)})."
+        if info["soft_limit_warning"]:
+            msg += f" Note: {info['soft_limit_warning']}"
+        return True, msg, info

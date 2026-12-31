@@ -93,13 +93,17 @@ def apply_windows_dark_title_bar(widget: QWidget, is_dark: bool) -> None:
         return
     try:
         import ctypes
+        from ctypes import wintypes
+
         hwnd = int(widget.winId())
         val = ctypes.c_int(1 if is_dark else 0)
         dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
         # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 2004+)
-        hr = dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+        hr = dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 20, ctypes.byref(val), ctypes.sizeof(val))
         if hr != 0:
-            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+            dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 19, ctypes.byref(val), ctypes.sizeof(val))
     except Exception:
         pass
 

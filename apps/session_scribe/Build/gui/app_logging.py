@@ -121,7 +121,12 @@ def show_fatal_startup_error(exc: Exception, log_path: str = LOG_PATH) -> None:
         if sys.platform == "win32":
             try:
                 import ctypes
-                ctypes.windll.user32.MessageBoxW(0, detail_msg, title, 0x10)  # MB_ICONERROR
+                from ctypes import wintypes
+
+                mb = ctypes.windll.user32.MessageBoxW
+                mb.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+                mb.restype = ctypes.c_int
+                mb(None, detail_msg, title, 0x10)  # MB_ICONERROR
             except Exception:
                 pass
 

@@ -71,7 +71,21 @@ IST = timezone(timedelta(hours=5, minutes=30))
 def parse_args():
     parser = argparse.ArgumentParser(description="Session Scribe Transcription Worker")
     parser.add_argument("--job-config", required=True, help="Path to JSON file with job configuration")
+    parser.add_argument("--key-stdin", action="store_true", help="Read API keys JSON line from stdin (never argv/env/disk)")
     return parser.parse_args()
+
+
+def _read_keys_from_stdin() -> Dict[str, str]:
+    """Read one JSON line {'api_keys': {provider: key}} from stdin and return dict."""
+    try:
+        line = sys.stdin.readline()
+        if not line:
+            return {}
+        payload = json.loads(line)
+        raw_map = payload.get("api_keys", {}) if isinstance(payload, dict) else {}
+        return {str(k).lower(): str(v).strip() for k, v in raw_map.items() if v}
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +310,8 @@ def main():
     else:
         cloud_profile = _cloud_engine.DEFAULT_PROFILES.get("nvidia_parakeet")
 
-    nvidia_api_key = os.environ.get("NVIDIA_API_KEY") or _cloud_engine.get_nvidia_api_key()
+    stdin_api_keys = _read_keys_from_stdin() if getattr(args, "key_stdin", False) else {}
+    nvidia_api_key = stdin_api_keys.get("nvidia") or os.environ.get("NVIDIA_API_KEY") or _cloud_engine.get_nvidia_api_key()
     current_engine = engine
     cloud_configuration_error_occurred = False
 

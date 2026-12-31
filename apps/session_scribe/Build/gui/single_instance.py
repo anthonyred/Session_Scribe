@@ -42,6 +42,10 @@ class SingleInstanceManager:
             return True
 
         kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = wintypes.DWORD
         # ERROR_ALREADY_EXISTS = 183
         self._mutex_handle = kernel32.CreateMutexW(None, False, self.mutex_name)
         err = kernel32.GetLastError()
@@ -76,6 +80,14 @@ class SingleInstanceManager:
             return
 
         user32 = ctypes.windll.user32
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
         target_hwnd = 0
 
         # Try reading lock file first
@@ -102,7 +114,10 @@ class SingleInstanceManager:
         """Release mutex and clean up lock file."""
         if self._is_primary and sys.platform == "win32":
             if self._mutex_handle:
-                ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
+                k32 = ctypes.windll.kernel32
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.CloseHandle(self._mutex_handle)
                 self._mutex_handle = None
             if os.path.isfile(self.lock_file):
                 try:

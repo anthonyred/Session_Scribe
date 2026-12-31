@@ -1729,7 +1729,7 @@ class ModelCard(tk.Frame):
         info_frame = tk.Frame(self, bg=bg_col)
         info_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Top line: Name + optional Coming Soon badge
+        # Top line: Name + optional Coming Soon / Availability badge
         name_line = tk.Frame(info_frame, bg=bg_col)
         name_line.pack(fill=tk.X, anchor=tk.W)
 
@@ -1743,18 +1743,29 @@ class ModelCard(tk.Frame):
         )
         self.lbl_name.pack(side=tk.LEFT)
 
+        self.avail_badge = tk.Label(
+            name_line,
+            text="Coming soon" if self.is_disabled else "",
+            font=("Segoe UI", 8, "bold"),
+            bg="#382806" if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else "#FEF3C7",
+            fg="#F59E0B" if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else "#B45309",
+            padx=6,
+            pady=1,
+            relief="flat",
+        )
         if self.is_disabled:
-            badge = tk.Label(
-                name_line,
-                text="Coming soon",
-                font=("Segoe UI", 8, "bold"),
-                bg="#382806" if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else "#FEF3C7",
-                fg="#F59E0B" if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else "#B45309",
-                padx=6,
-                pady=1,
-                relief="flat",
-            )
-            badge.pack(side=tk.LEFT, padx=8)
+            self.avail_badge.pack(side=tk.LEFT, padx=8)
+
+        self.lbl_avail_reason = tk.Label(
+            info_frame,
+            text="",
+            font=("Segoe UI", 8),
+            bg=bg_col,
+            fg="#B91C1C",
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=540,
+        )
 
         # Middle line: Description
         fg_desc = theme.COLOR_TEXT_MUTED if self.is_disabled else theme.COLOR_TEXT_SECONDARY
@@ -1853,6 +1864,31 @@ class ModelCard(tk.Frame):
             # Center lightning or dot
             self.icon_canvas.create_oval(12, 13, 16, 17, fill="white", outline="white")
 
+    def set_availability(self, status: str, label: str, reason: str = ""):
+        """Update availability badge and disable card cleanly when unavailable for this account."""
+        if self.model_info.is_disabled_template:
+            return
+        self.is_disabled = status == "unavailable"
+        if status == "available":
+            bg_b, fg_b = ("#14532D", "#DCFCE7") if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else ("#DCFCE7", "#14532D")
+        elif status == "unavailable":
+            bg_b, fg_b = ("#7F1D1D", "#FEE2E2") if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else ("#FEE2E2", "#7F1D1D")
+        else:
+            bg_b, fg_b = ("#78350F", "#FEF3C7") if theme.PALETTE_DARK["card_bg"] == theme.COLOR_CARD_BG else ("#FEF3C7", "#78350F")
+        try:
+            self.avail_badge.configure(text=label, bg=bg_b, fg=fg_b)
+            self.avail_badge.pack(side=tk.LEFT, padx=8)
+            if status == "unavailable" and reason:
+                self.lbl_avail_reason.configure(text=reason)
+                self.lbl_avail_reason.pack(fill=tk.X, pady=(0, 4), before=self.lbl_desc)
+            else:
+                self.lbl_avail_reason.pack_forget()
+            self.lbl_name.configure(fg=theme.COLOR_TEXT_MUTED if self.is_disabled else theme.COLOR_TEXT_PRIMARY)
+            self.configure(cursor="arrow" if self.is_disabled else "hand2")
+            self._draw_indicator()
+        except Exception:
+            pass
+
     def set_selected(self, selected: bool):
         self.is_selected = selected
         if not self.is_disabled:
@@ -1893,6 +1929,8 @@ class ReTranscribeDialog(tk.Toplevel):
         on_start_callback: Callable[..., None],
         event_root: str = "",
         vault: Optional[VoiceVault] = None,
+        availability_checker: Optional[Callable[[str], Dict[str, Any]]] = None,
+        auto_check_models: bool = True,
     ):
         super().__init__(parent)
         self.title("Re-transcribe with Model Choice")
@@ -1907,12 +1945,16 @@ class ReTranscribeDialog(tk.Toplevel):
         self.on_start_callback = on_start_callback
         self.event_root = event_root
         self.vault = vault
+        self._availability_checker = availability_checker
+        self._availability_map: Dict[str, Dict[str, Any]] = {}
 
         total_dur = sum(c.get("duration", 0.0) for c in clips)
         self.total_dur_sec = total_dur
 
         self.mode_var = tk.StringVar(value="compare")
-        self.model_var = tk.StringVar(value="whisper-medium")
+        all_init = model_registry.get_local_models(max_vram_mb=4096) + model_registry.get_cloud_models(include_templates=False)
+        default_mid = _cloud_engine.select_best_available_model(all_init, self._availability_map) or "whisper-medium"
+        self.model_var = tk.StringVar(value=default_mid)
         self.rate_warn_var = tk.StringVar(value="")
         self.est_info_var = tk.StringVar(value="")
         self.progress_msg_var = tk.StringVar(value="Ready to re-transcribe.")
@@ -1926,6 +1968,8 @@ class ReTranscribeDialog(tk.Toplevel):
         self._build_ui()
         self._update_estimates()
         self.bind("<Escape>", lambda _e: self._on_escape())
+        if auto_check_models:
+            self._check_models_clicked(force=False)
 
     def _on_escape(self):
         if not self.is_transcribing:
@@ -1974,6 +2018,36 @@ class ReTranscribeDialog(tk.Toplevel):
 
         self.btn_cancel = ttk.Button(self.btn_box, text="Cancel", command=self.destroy)
         self.btn_cancel.pack(side=tk.RIGHT, padx=4)
+
+        self.btn_check_models = ttk.Button(
+            self.btn_box,
+            text="Check models",
+            command=lambda: self._check_models_clicked(force=True),
+        )
+        self.btn_check_models.pack(side=tk.LEFT, padx=4)
+
+        self.btn_providers = ttk.Button(
+            self.btn_box,
+            text="Providers & Keys…",
+            command=self._open_providers_dialog,
+        )
+        self.btn_providers.pack(side=tk.LEFT, padx=4)
+
+        self.last_checked_var = tk.StringVar(value="Last checked: —")
+        self.lbl_last_checked = tk.Label(
+            self.btn_box,
+            textvariable=self.last_checked_var,
+            font=("Segoe UI", 8),
+            bg=theme.COLOR_CARD_BG,
+            fg=theme.COLOR_TEXT_SECONDARY,
+        )
+        self.lbl_last_checked.pack(side=tk.LEFT, padx=(4, 8))
+
+        self.btn_use_turbo = ttk.Button(
+            self.btn_box,
+            text="Use Local Whisper large-v3-turbo",
+            command=self._use_local_turbo_fallback,
+        )
 
         # ------------------------------------------------------------------
         # 2. Central Scrollable Body with Universal Scrolling & Drag Pan
@@ -2208,6 +2282,84 @@ class ReTranscribeDialog(tk.Toplevel):
             self._model_cards[m.id] = m_card
             self._scroller.register_drag_widget(m_card)
 
+        # Group C: Multi-Provider HTTPS Cloud (Groq / Deepgram / OpenAI)
+        self._provider_status_labels: Dict[str, tk.Label] = {}
+        try:
+            from scribe_core.stt_providers import AvailabilityStatus, get_provider_registry
+
+            prov_reg = get_provider_registry()
+            for prov, models in prov_reg.list_models_grouped(include_retired=False):
+                caps = prov.capabilities
+                if caps.provider_id in ("local", "nvidia"):
+                    continue
+                tk.Label(
+                    models_container,
+                    text=f"{caps.display_name} (HTTPS API — audio chunks only):",
+                    font=("Segoe UI", 9, "bold"),
+                    bg=theme.COLOR_CARD_BG,
+                    fg=theme.COLOR_TEXT_PRIMARY,
+                ).pack(anchor=tk.W, pady=(12, 6))
+                for ms in models:
+                    qid = ms.qualified_id
+                    cost_est = prov_reg.estimate_cost(qid, self.total_dur_sec)
+                    chunk_txt = prov_reg.format_chunk_info(qid, self.total_dur_sec)
+                    info_obj = model_registry.ModelInfo(
+                        id=qid,
+                        name=ms.name,
+                        provider=caps.provider_id,
+                        engine_type=caps.provider_id,
+                        vram_mb=0,
+                        fits_4gb_gpu=True,
+                        is_active=True,
+                        is_disabled_template=(not ms.supports_word_timestamps),
+                        speed_factor=ms.speed_factor,
+                        cost_per_minute_usd=ms.price_per_min_usd,
+                        rate_limit_clip_threshold_sec=ms.max_request_seconds or 600.0,
+                        description=(
+                            f"${ms.price_per_min_usd:.4f}/min · Est. ${cost_est:.4f}"
+                            + (f" · {chunk_txt}" if chunk_txt else "")
+                            + (f" · {ms.notes}" if ms.notes else "")
+                        ),
+                        rate_limit_note=ms.deprecation_note or ms.indian_english_note or "",
+                        max_request_seconds=ms.max_request_seconds,
+                        max_request_bytes=ms.max_request_bytes,
+                    )
+                    m_card = ModelCard(
+                        models_container,
+                        model_info=info_obj,
+                        is_selected=(self.model_var.get() == qid),
+                        on_select=self._on_model_selected,
+                        on_navigate=self._on_model_keyboard_nav,
+                    )
+                    m_card.pack(fill=tk.X, pady=3)
+                    self._model_cards[qid] = m_card
+                    self._scroller.register_drag_widget(m_card)
+                    if not ms.supports_word_timestamps:
+                        m_card.set_availability("unavailable", AvailabilityStatus.label(AvailabilityStatus.NO_WORD_TIMESTAMPS), "Model does not return word-level timestamps required for speaker mapping.")
+        except Exception:
+            pass
+
+        self._auto_refresh_id = self.after(60_000, self._auto_refresh_models)
+
+    def _open_providers_dialog(self):
+        try:
+            from gui.providers_dialog import ProvidersDialog
+
+            ProvidersDialog(self, vault=self.vault, on_changed=lambda: self._check_models_clicked(force=True))
+        except Exception as exc:
+            messagebox.showerror("Providers & Keys", f"Could not open Providers & Keys dialog:\n{exc}", parent=self)
+
+    def _auto_refresh_models(self):
+        self._auto_refresh_id = None
+        if not self.winfo_exists():
+            return
+        if not self.is_transcribing:
+            self._check_models_clicked(force=False)
+        try:
+            self._auto_refresh_id = self.after(60_000, self._auto_refresh_models)
+        except Exception:
+            pass
+
     def _resolve_file_size(self, clip_dict: Dict[str, Any]) -> str:
         cand = [
             clip_dict.get("path", ""),
@@ -2237,9 +2389,67 @@ class ReTranscribeDialog(tk.Toplevel):
         self._update_estimates()
 
     def _on_model_selected(self, model_id: str):
+        card = self._model_cards.get(model_id)
+        if card is not None and card.is_disabled:
+            return
         self.model_var.set(model_id)
-        for mid, card in self._model_cards.items():
-            card.set_selected(mid == model_id)
+        for mid, c in self._model_cards.items():
+            c.set_selected(mid == model_id)
+        self._update_estimates()
+
+    def _use_local_turbo_fallback(self):
+        self.btn_use_turbo.pack_forget()
+        self._on_model_selected("whisper-large-v3-turbo")
+
+    def _check_models_clicked(self, force: bool = True):
+        cloud_models = model_registry.get_cloud_models(include_templates=False)
+        if not cloud_models:
+            return
+        self.btn_check_models.configure(state=tk.DISABLED, text="Checking...")
+
+        def _bg():
+            results: Dict[str, Dict[str, Any]] = {}
+            for cm in cloud_models:
+                try:
+                    if self._availability_checker is not None:
+                        results[cm.id] = self._availability_checker(cm.id)
+                    else:
+                        results[cm.id] = _cloud_engine.check_model_availability(cm.id, force=force)
+                except Exception as exc:
+                    results[cm.id] = {
+                        "model_id": cm.id,
+                        "status": "unknown",
+                        "label": "Unknown",
+                        "error_class": "error",
+                        "reason": str(exc),
+                    }
+            try:
+                self.after(0, lambda: self._apply_availability_results(results))
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _apply_availability_results(self, results: Dict[str, Dict[str, Any]]):
+        if not self.winfo_exists():
+            return
+        self._availability_map.update(results)
+        self.btn_check_models.configure(state=tk.NORMAL, text="Check models")
+        try:
+            self.last_checked_var.set(f"Last checked: {time.strftime('%H:%M:%S')}")
+        except Exception:
+            pass
+        for mid, av in results.items():
+            card = self._model_cards.get(mid)
+            if card is not None:
+                card.set_availability(av.get("status", "unknown"), av.get("label", "Unknown"), av.get("reason", ""))
+        # Ensure selected model is never unavailable
+        curr = self.model_var.get()
+        if self._availability_map.get(curr, {}).get("status") == "unavailable":
+            all_m = model_registry.get_local_models(max_vram_mb=4096) + model_registry.get_cloud_models(include_templates=False)
+            best = _cloud_engine.select_best_available_model(all_m, self._availability_map)
+            if best:
+                self._on_model_selected(best)
         self._update_estimates()
 
     def _on_model_keyboard_nav(self, direction: str):
@@ -2280,15 +2490,16 @@ class ReTranscribeDialog(tk.Toplevel):
             f"Estimated Time: ~{est_time_str} ({est['speedup']:.1f}x real-time) · {cost_txt} · Provider: {m.provider.upper()}"
         )
 
-        warn = model_registry.check_rate_limit_warning(m_id, self.total_dur_sec)
-        if warn:
-            self.rate_warn_var.set(warn)
+        chunk_info = model_registry.format_chunk_plan_info(m_id, self.total_dur_sec)
+        if chunk_info:
+            self.rate_warn_var.set(chunk_info)
             self.warn_bar.pack(fill=tk.X, pady=(0, 6))
         else:
             self.rate_warn_var.set("")
             self.warn_bar.pack_forget()
 
-        if m.is_disabled_template:
+        av = self._availability_map.get(m_id, {})
+        if m.is_disabled_template or m.is_retired or av.get("status") == "unavailable":
             self.btn_start.configure(state=tk.DISABLED)
         else:
             self.btn_start.configure(state=tk.NORMAL)
@@ -2400,9 +2611,21 @@ class ReTranscribeDialog(tk.Toplevel):
         self.btn_cancel.configure(state=tk.NORMAL)
         self.progress_msg_var.set("Ready to re-transcribe.")
         self.progress_bar.configure(value=0.0)
+        err_str = str(exc)
+        err_cls, _ = _cloud_engine.classify_cloud_error(exc, err_str)
+        if err_cls == _cloud_engine.FAILOVER_FUNCTION_NOT_FOUND or "not found for account" in err_str.lower():
+            self.rate_warn_var.set(_cloud_engine.UNAVAILABLE_MODEL_MESSAGE)
+            self.warn_bar.pack(fill=tk.X, pady=(0, 6))
+            self.btn_use_turbo.pack(side=tk.LEFT, padx=4)
+            messagebox.showerror(
+                "Model Unavailable",
+                f"{_cloud_engine.UNAVAILABLE_MODEL_MESSAGE}\n\nDetails:\n{err_str}",
+                parent=self,
+            )
+            return
         messagebox.showerror(
             "Re-transcription Error",
-            f"An error occurred during re-transcription:\n\n{exc}",
+            f"An error occurred during re-transcription:\n\n{err_str}",
             parent=self,
         )
 

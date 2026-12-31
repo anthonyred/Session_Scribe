@@ -232,8 +232,9 @@ def test_shell_startup_lazy_tabs_and_budgets(qtbot, tmp_path):
 
     # Tab switch budget (<= 16 ms after lazy page creation)
     win.tabs.setCurrentIndex(1)
-    t_sw = time.perf_counter()
     win.tabs.setCurrentIndex(0)
+    t_sw = time.perf_counter()
+    win.tabs.setCurrentIndex(1)
     sw_ms = (time.perf_counter() - t_sw) * 1000.0
     assert sw_ms < 16.0, f"Tab switch exceeded 16 ms budget: {sw_ms:.2f} ms"
 

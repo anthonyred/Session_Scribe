@@ -336,61 +336,35 @@ def execute_clip_retranscription(
                 message="NVIDIA API key required for cloud transcription. Configure key in settings or .env.",
             )
 
-        profile = _cloud_engine.get_profile_by_id(model_info.id)
-        if not profile:
-            profile = _cloud_engine.get_profile_by_id("nvidia_parakeet")
-        if not profile or (model_info.function_id and profile.function_id != model_info.function_id):
-            profile = _cloud_engine.ProviderProfile(
-                id=model_info.id,
-                name=model_info.name,
-                function_id=model_info.function_id or "d3fe9151-442b-4204-a70d-5fcc597fd610",
-                engine_type=model_info.engine_type,
+        profile = _cloud_engine.resolve_profile_for_model(model_info.id)
+        if profile is None:
+            raise _cloud_engine.CloudTranscriptionError(
+                f"No valid cloud ProviderProfile found for model '{model_info.id}'."
             )
 
-        # Silence-aware chunking (max 120s per chunk for reliability)
-        split_points = _cloud_engine.find_silence_split_points(temp_wav, target_chunk_sec=120.0)
-        total_chunks = len(split_points)
+        safe_mid = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_info.id)
+        resume_file = os.path.join(work_dir, f"{stem}_{safe_mid}_chunks.json")
+        chunk_res = _cloud_engine.transcribe_cloud_clip_chunked(
+            wav_path=temp_wav,
+            profile=profile,
+            api_key=key,
+            work_dir=work_dir,
+            ffmpeg_bin=ffmpeg_bin,
+            max_request_seconds=model_info.max_request_seconds or 120.0,
+            max_request_bytes=model_info.max_request_bytes or 3_900_000,
+            resume_state_path=resume_file,
+            progress_callback=progress_callback,
+        )
+        uploaded_bytes = int(chunk_res["uploaded_bytes"])
+        requests_count = int(chunk_res["requests_count"])
 
-        for chunk_idx, (c_start, c_end) in enumerate(split_points, 1):
-            c_dur = c_end - c_start
-            pct = 10.0 + round(80.0 * (chunk_idx / max(1, total_chunks)), 1)
-            if progress_callback:
-                progress_callback({
-                    "stage": "transcribing",
-                    "percent": pct,
-                    "message": f"Transcribing slice {chunk_idx}/{total_chunks} ({c_start:.1f}s - {c_end:.1f}s) via NVIDIA Riva...",
-                })
-
-            chunk_wav = os.path.join(work_dir, f"{stem}_chunk_{chunk_idx}.wav")
-            extract_audio_slice(ffmpeg_bin, temp_wav, chunk_wav, start_sec=c_start, duration_sec=c_dur)
-
-            with open(chunk_wav, "rb") as fh:
-                chunk_bytes = fh.read()
-
-            uploaded_bytes += len(chunk_bytes)
-            requests_count += 1
-
-            words = _cloud_engine.transcribe_audio_chunk_riva(chunk_bytes, profile, key)
-            chunk_segs = _cloud_engine.build_segments_from_words(words)
-            for s in chunk_segs:
-                all_segments.append({
-                    "start": round(s.get("start", 0.0) + c_start, 3),
-                    "end": round(s.get("end", 0.0) + c_start, 3),
-                    "text": s.get("text", ""),
-                })
-
-            try:
-                os.remove(chunk_wav)
-            except Exception:
-                pass
-
-        if uploaded_bytes == 0 or requests_count == 0:
+        if uploaded_bytes == 0 and chunk_res["resumed_chunks"] == 0:
             raise RuntimeError(
                 f"Cloud re-transcription for '{clip_name}' failed: 0 bytes uploaded or 0 requests completed. "
                 "No cloud audio was transmitted."
             )
 
-        final_segments = all_segments
+        final_segments = chunk_res["segments"]
 
     else:
         # Local model execution

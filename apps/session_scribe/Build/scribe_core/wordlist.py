@@ -282,14 +282,30 @@ WORDLIST: Tuple[str, ...] = (
 )
 
 
-def generate_memorable_passphrase(word_count: int = 6, separator: str = " ") -> str:
+def generate_memorable_passphrase(word_count: int = 6, separator: str = " ", max_attempts: int = 128) -> str:
     """
     Generates a cryptographically secure, memorable passphrase composed of
     random words selected with secrets.choice() from the local 2048-word list.
     6 words yield ~66 bits of entropy (2048^6 = 7.3e19 combinations),
     which easily resists offline dictionary attacks and guessability estimators.
+
+    Uses bounded rejection sampling against evaluate_passphrase_strength() so
+    generated passphrases are never rejected by the app's own strength policy
+    (e.g. if the BIP-39 wordlist draws blocked keywords such as 'scribe' or
+    'master') while remaining uniform random over valid candidates.
     """
     if word_count < 4:
         raise ValueError("Passphrase must consist of at least 4 words for adequate security.")
-    selected = [secrets.choice(WORDLIST) for _ in range(word_count)]
-    return separator.join(selected)
+    from scribe_core.vault_crypto import evaluate_passphrase_strength
+
+    last_candidate = ""
+    for _ in range(max(1, int(max_attempts))):
+        selected = [secrets.choice(WORDLIST) for _ in range(word_count)]
+        candidate = separator.join(selected)
+        last_candidate = candidate
+        if evaluate_passphrase_strength(candidate).get("valid", False):
+            return candidate
+    raise RuntimeError(
+        f"Could not generate a policy-compliant {word_count}-word passphrase within {max_attempts} attempts "
+        f"(last candidate length={len(last_candidate)})."
+    )

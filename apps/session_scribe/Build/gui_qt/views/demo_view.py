@@ -158,8 +158,16 @@ class DemoView(QWidget):
 
         # Card 4: EmptyState showcase
         c_empty = Card()
-        c_empty.body_layout.addWidget(EmptyState("Empty State Component", "Displayed when a view has no loaded event or transcript rows yet."))
+        self.empty_state = EmptyState(
+            "Empty State Component",
+            "Displayed when a view has no loaded event or transcript rows yet.",
+            parent=c_empty,
+        )
+        c_empty.body_layout.addWidget(self.empty_state)
         lay.addWidget(c_empty)
+
+    def apply_theme(self, mode: str) -> None:
+        self.empty_state.apply_theme(mode)
 
     def _toggle_sample_error(self) -> None:
         if self.name_field.edit.property("ssInvalid") == "true":

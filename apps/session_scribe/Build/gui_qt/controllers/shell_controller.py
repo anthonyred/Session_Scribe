@@ -2,7 +2,8 @@
 gui_qt/controllers/shell_controller.py
 
 Pure-Python controller for the Qt main shell (zero PySide6 imports).
-Owns navigation tab definitions, text-scale choices, and window geometry validation.
+Owns navigation tab definitions (Phase S3UX stage numbering — labels only;
+no code, module, or file renames), text-scale choices, and window geometry validation.
 """
 
 from __future__ import annotations
@@ -37,26 +38,32 @@ class ShellController:
     def __init__(self) -> None:
         self._tabs: List[TabSpec] = [
             TabSpec(
+                key="stage1",
+                title="Stage 1: Setup",
+                is_placeholder=False,
+                subtitle="Vault-protected APIs & Providers and Voice Profiles.",
+            ),
+            TabSpec(
                 key="stage2",
-                title="Stage 2",
+                title="Stage 2: Event Setup & Separation",
                 is_placeholder=False,
                 subtitle="Media ingest, session detection, event roster & manifest UUIDs.",
             ),
             TabSpec(
                 key="stage3",
-                title="Stage 3",
-                is_placeholder=True,
-                subtitle="Transcription, live telemetry, Re-Identify & transcript editor (arriving in Phase Q5).",
+                title="Stage 3: Transcription",
+                is_placeholder=False,
+                subtitle="Transcription, live telemetry, approval & combining.",
             ),
             TabSpec(
                 key="stage4",
-                title="Stage 4 (Soon)",
+                title="Stage 4: OCR & Slides (soon)",
                 is_placeholder=True,
-                subtitle="Post-processing and export tools are planned for a future release.",
+                subtitle="OCR and slide extraction are planned for a future release.",
             ),
             TabSpec(
                 key="stage5",
-                title="Stage 5 (Soon)",
+                title="Stage 5: Tech Document (soon)",
                 is_placeholder=True,
                 subtitle="Technical document generation is planned for a future release.",
             ),

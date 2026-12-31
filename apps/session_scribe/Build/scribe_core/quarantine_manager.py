@@ -367,7 +367,7 @@ class QuarantineManager:
 
     def list_quarantined_profiles(self) -> List[Dict[str, Any]]:
         """Returns list of currently quarantined profiles and their time status."""
-        active_ids = self.storage.list_identity_ids()
+        active_ids = self.storage.list_identity_ids(include_quarantined=True)
         quarantined = []
         now = datetime.now(timezone.utc)
 

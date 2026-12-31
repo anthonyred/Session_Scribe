@@ -39,6 +39,7 @@ from gui.stage3_tab import (
 from scribe_core.clip_state import write_clip, read_clip
 from scribe_core.event_paths import derive_event_paths
 from scribe_core.cloud_engine import CloudTranscriptionError
+from scribe_core.voice_vault import VoiceVault
 
 
 class TestFailoverFormattingAndState(unittest.TestCase):
@@ -183,9 +184,16 @@ class TestLockedTotalsRow(unittest.TestCase):
     def setUpClass(cls):
         cls.root = tk.Tk()
         cls.root.withdraw()
+        cls._vault_dir = tempfile.mkdtemp(prefix="ss_totals_vault_")
+        cls.vault = VoiceVault(keys_dir=cls._vault_dir, time_cost=1, memory_cost=1024, parallelism=2)
 
     @classmethod
     def tearDownClass(cls):
+        try:
+            cls.vault.close()
+        except Exception:
+            pass
+        shutil.rmtree(cls._vault_dir, ignore_errors=True)
         try:
             cls.root.destroy()
         except Exception:
@@ -247,7 +255,7 @@ class TestLockedTotalsRow(unittest.TestCase):
         self.ctx.event_dir_var.set(self.event_dir)
         self.ctx.event_name_var.set("Test Totals")
         self.ctx.event_date_var.set("2026-11-03")
-        self.tab = Stage3Tab(self.root, ctx=self.ctx)
+        self.tab = Stage3Tab(self.root, ctx=self.ctx, vault=self.vault)
         self.tab.pack(fill=tk.BOTH, expand=True)
         self.tab._load_manifest(silent=True)
         self.root.update()

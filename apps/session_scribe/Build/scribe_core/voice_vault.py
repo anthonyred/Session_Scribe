@@ -30,6 +30,7 @@ import shutil
 import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from scribe_core.key_hierarchy import (
@@ -146,6 +147,8 @@ if sys.platform == "win32":
     _wts_user32.TranslateMessage.restype = wintypes.BOOL
     _wts_user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     _wts_user32.DispatchMessageW.restype = wintypes.LPARAM
+    _wts_user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _wts_user32.PostMessageW.restype = wintypes.BOOL
     _wts_api32.WTSRegisterSessionNotification.argtypes = [wintypes.HWND, wintypes.DWORD]
     _wts_api32.WTSRegisterSessionNotification.restype = wintypes.BOOL
     _wts_api32.WTSUnRegisterSessionNotification.argtypes = [wintypes.HWND]
@@ -163,89 +166,140 @@ class WindowsSessionLockHook:
         self.hwnd: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._close_lock = threading.Lock()
+        self._stopped = False
         self._wake_handle: Optional[int] = None
         self._wnd_proc = None
         self._class_atom = None
 
         if sys.platform == "win32":
+            self_ref = weakref.ref(self)
+
             def py_wnd_proc(hwnd, msg, wparam, lparam):
-                if msg == WM_WTSSESSION_CHANGE:
-                    if wparam == WTS_SESSION_LOCK:
+                if msg == WM_WTSSESSION_CHANGE and wparam == WTS_SESSION_LOCK:
+                    hook = self_ref()
+                    if hook is not None and not hook._stop_event.is_set():
                         logger.info("Windows Session Lock event detected. Invoking vault auto-lock.")
                         try:
-                            self.lock_callback()
+                            hook.lock_callback()
                         except Exception:
                             pass
                     return 0
                 return _wts_user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
             self._wnd_proc = _WTS_WNDPROC(py_wnd_proc)
-            if threading.current_thread() is threading.main_thread():
-                gc.collect()
             self._wake_handle = _wts_kernel32.CreateEventW(None, True, False, None)
-            self._thread = threading.Thread(target=self._run_message_loop, daemon=True)
+            self._thread = threading.Thread(target=self._run_message_loop, name="WTSLockHook", daemon=True)
             self._thread.start()
 
+    def _close_wake_handle_locked(self) -> None:
+        h = self._wake_handle
+        if h:
+            self._wake_handle = None
+            try:
+                _wts_kernel32.CloseHandle(h)
+            except Exception:
+                pass
+
     def _run_message_loop(self) -> None:
+        class_name = f"SessionScribe_WTSHook_{os.getpid()}_{id(self)}"
+        h_instance = None
+        registered = False
+        wts_registered = False
+        local_hwnd = None
         try:
-            class_name = f"SessionScribe_WTSHook_{os.getpid()}_{id(self)}"
             wc = _WTS_WNDCLASSW()
             wc.lpfnWndProc = self._wnd_proc
             wc.lpszClassName = class_name
-            wc.hInstance = _wts_kernel32.GetModuleHandleW(None)
+            h_instance = _wts_kernel32.GetModuleHandleW(None)
+            wc.hInstance = h_instance
 
             self._class_atom = _wts_user32.RegisterClassW(ctypes.byref(wc))
             if not self._class_atom:
                 return
+            registered = True
 
             HWND_MESSAGE = wintypes.HWND(-3)
-            self.hwnd = _wts_user32.CreateWindowExW(
-                0, class_name, "SessionScribeWTS", 0, 0, 0, 0, 0, HWND_MESSAGE, None, wc.hInstance, None
+            local_hwnd = _wts_user32.CreateWindowExW(
+                0, class_name, "SessionScribeWTS", 0, 0, 0, 0, 0, HWND_MESSAGE, None, h_instance, None
             )
-
-            if not self.hwnd:
+            if not local_hwnd:
                 return
+            self.hwnd = local_hwnd
 
-            _wts_api32.WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION)
+            if _wts_api32.WTSRegisterSessionNotification(local_hwnd, NOTIFY_FOR_THIS_SESSION):
+                wts_registered = True
 
             msg = wintypes.MSG()
-            handles = (wintypes.HANDLE * 1)(self._wake_handle) if self._wake_handle else None
+            wake_h = self._wake_handle
+            handles = (wintypes.HANDLE * 1)(wake_h) if wake_h else None
             while not self._stop_event.is_set():
                 if handles is not None:
-                    _wts_user32.MsgWaitForMultipleObjects(1, handles, False, 5000, 0x04FF)  # QS_ALLINPUT
+                    res = _wts_user32.MsgWaitForMultipleObjects(1, handles, False, 5000, 0x04FF)  # QS_ALLINPUT
+                    if res == 0xFFFFFFFF:  # WAIT_FAILED
+                        break
                 else:
                     _wts_user32.MsgWaitForMultipleObjects(0, None, False, 200, 0x04FF)
                 if self._stop_event.is_set():
                     break
                 while _wts_user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE = 1
                     if msg.message == 0x0012:  # WM_QUIT
+                        self._stop_event.set()
                         break
                     _wts_user32.TranslateMessage(ctypes.byref(msg))
                     _wts_user32.DispatchMessageW(ctypes.byref(msg))
-
-            _wts_api32.WTSUnRegisterSessionNotification(self.hwnd)
-            _wts_user32.DestroyWindow(self.hwnd)
-            self.hwnd = None
-            _wts_user32.UnregisterClassW(class_name, wc.hInstance)
         except Exception as e:
             logger.debug("WindowsSessionLockHook error: %s", e)
+        finally:
+            try:
+                if wts_registered and local_hwnd:
+                    _wts_api32.WTSUnRegisterSessionNotification(local_hwnd)
+            except Exception:
+                pass
+            try:
+                if local_hwnd:
+                    _wts_user32.DestroyWindow(local_hwnd)
+            except Exception:
+                pass
+            self.hwnd = None
+            try:
+                if registered and h_instance is not None:
+                    _wts_user32.UnregisterClassW(class_name, h_instance)
+            except Exception:
+                pass
+            self._class_atom = None
+            # Only close wake handle here if stop() already timed out / marked stopped.
+            with self._close_lock:
+                if self._stopped:
+                    self._close_wake_handle_locked()
 
     def stop(self) -> None:
         self._stop_event.set()
-        if sys.platform == "win32":
-            if self._wake_handle:
-                try:
-                    _wts_kernel32.SetEvent(self._wake_handle)
-                except Exception:
-                    pass
-            if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
-                self._thread.join(timeout=1.0)
-            if self._wake_handle and not (self._thread and self._thread.is_alive()):
-                try:
-                    _wts_kernel32.CloseHandle(self._wake_handle)
-                except Exception:
-                    pass
-                self._wake_handle = None
+        if sys.platform != "win32":
+            return
+        with self._close_lock:
+            if self._stopped:
+                return
+            wake_h = self._wake_handle
+            hwnd = self.hwnd
+        if wake_h:
+            try:
+                _wts_kernel32.SetEvent(wake_h)
+            except Exception:
+                pass
+        if hwnd:
+            try:
+                _wts_user32.PostMessageW(hwnd, 0x0012, 0, 0)  # WM_QUIT
+            except Exception:
+                pass
+        t = self._thread
+        if t and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=3.0)
+        with self._close_lock:
+            self._stopped = True
+            if not (t and t.is_alive()):
+                self._close_wake_handle_locked()
+            self._thread = None
 
 
 class VoiceVault:

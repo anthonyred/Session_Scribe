@@ -43,16 +43,32 @@ def make_dpi_aware() -> None:
     if sys.platform == "win32":
         try:
             import ctypes
+            from ctypes import wintypes
+
+            fn_ctx = ctypes.windll.user32.SetProcessDpiAwarenessContext
+            fn_ctx.argtypes = [wintypes.HANDLE]
+            fn_ctx.restype = wintypes.BOOL
             # Try Per-Monitor V2 (-4) first
-            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            fn_ctx(ctypes.c_void_p(-4))
         except Exception:
             try:
+                import ctypes
+
+                fn_sc = ctypes.windll.shcore.SetProcessDpiAwareness
+                fn_sc.argtypes = [ctypes.c_int]
+                fn_sc.restype = ctypes.c_long
                 # Shcore SetProcessDpiAwareness: 2 = PROCESS_PER_MONITOR_DPI_AWARE
-                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+                fn_sc(2)
             except Exception:
                 try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    fn_da = ctypes.windll.user32.SetProcessDPIAware
+                    fn_da.argtypes = []
+                    fn_da.restype = wintypes.BOOL
                     # Fallback to User32 SetProcessDPIAware
-                    ctypes.windll.user32.SetProcessDPIAware()
+                    fn_da()
                 except Exception:
                     pass
 
@@ -85,6 +101,12 @@ def get_monitor_work_area(hwnd: Optional[int] = None) -> Tuple[int, int, int, in
             ]
 
         user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        user32.SystemParametersInfoW.restype = wintypes.BOOL
         if hwnd:
             MONITOR_DEFAULTTONEAREST = 2
             hMon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
@@ -111,7 +133,18 @@ def get_window_dpi(hwnd: Optional[int] = None) -> int:
         return 96
     try:
         import ctypes
+        from ctypes import wintypes
+
         user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        user32.GetDpiForWindow.restype = wintypes.UINT
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+        gdi32.GetDeviceCaps.restype = ctypes.c_int
         if hwnd:
             try:
                 dpi = user32.GetDpiForWindow(hwnd)
@@ -122,16 +155,16 @@ def get_window_dpi(hwnd: Optional[int] = None) -> int:
             try:
                 hdc = user32.GetDC(hwnd)
                 LOGPIXELSX = 88
-                dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, LOGPIXELSX)
+                dpi = gdi32.GetDeviceCaps(hdc, LOGPIXELSX)
                 user32.ReleaseDC(hwnd, hdc)
                 if dpi > 0:
                     return dpi
             except Exception:
                 pass
         # System DPI fallback
-        hdc = user32.GetDC(0)
-        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)
-        user32.ReleaseDC(0, hdc)
+        hdc = user32.GetDC(None)
+        dpi = gdi32.GetDeviceCaps(hdc, 88)
+        user32.ReleaseDC(None, hdc)
         return dpi if dpi > 0 else 96
     except Exception:
         return 96
@@ -173,7 +206,10 @@ def set_window_dark_title_bar(root_or_hwnd: Any, dark: bool = True) -> bool:
         if is_widget:
             try:
                 raw_id = root_or_hwnd.winfo_id()
-                parent = ctypes.windll.user32.GetParent(raw_id)
+                u32 = ctypes.windll.user32
+                u32.GetParent.argtypes = [wintypes.HWND]
+                u32.GetParent.restype = wintypes.HWND
+                parent = u32.GetParent(raw_id)
                 hwnd = parent if parent else raw_id
             except Exception:
                 return False
@@ -186,6 +222,8 @@ def set_window_dark_title_bar(root_or_hwnd: Any, dark: bool = True) -> bool:
             return True
 
         dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
         DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19
         val = c_int(1 if dark else 0)
@@ -1949,9 +1987,22 @@ def _apply_win32_window_buttons(
         return
     try:
         import ctypes
+        from ctypes import wintypes
 
         win.update_idletasks()
         user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.GetSystemMenu.argtypes = [wintypes.HWND, wintypes.BOOL]
+        user32.GetSystemMenu.restype = wintypes.HMENU
+        user32.EnableMenuItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+        user32.EnableMenuItem.restype = wintypes.BOOL
         hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
         if not hwnd:
             return

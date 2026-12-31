@@ -41,6 +41,7 @@ from scribe_core.manifest import EventDetails
 from scribe_core.media_separator import SeparationPreview
 from scribe_core.session_grouper import ClipInfo, PhotoInfo, SessionInfo
 
+from ..controllers.event_context import EventContext
 from ..controllers.stage2_controller import (
     Stage2Controller,
     can_move_files,
@@ -59,6 +60,7 @@ from .components import (
     ProgressBar,
     SecondaryButton,
     SectionHeader,
+    SegmentedControl,
     TextField,
 )
 from .stage2_models import PhotosTableModel, SessionsTableModel
@@ -98,11 +100,16 @@ class Stage2View(QWidget):
         self,
         controller: Optional[Stage2Controller] = None,
         toast_cb: Optional[Callable[[str], None]] = None,
+        on_enroll_requested: Optional[Callable[[], None]] = None,
+        event_context: Optional[EventContext] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.controller = controller or Stage2Controller()
         self._toast_cb = toast_cb or (lambda _m: None)
+        self._on_enroll_requested = on_enroll_requested
+        self.event_context = event_context
+        self._suppress_ctx_sync = False
         self._pool = QThreadPool.globalInstance()
         self._active_task: Optional[AsyncTask] = None
 
@@ -121,6 +128,8 @@ class Stage2View(QWidget):
 
         self._build_ui()
         self._refresh_button_states()
+        if self.event_context is not None:
+            self.event_context.add_listener(self._on_context_event_changed)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -138,6 +147,10 @@ class Stage2View(QWidget):
         # ── Card 1: Event Details ──────────────────────────────────────
         c_event = Card()
         c_event.body_layout.addWidget(SectionHeader("Event details", "Select the event root folder and complete metadata."))
+
+        self.provider_readonly_label = QLabel("Transcription provider: Local Whisper (change in the APIs tab)")
+        self.provider_readonly_label.setProperty("ssRole", "hint")
+        c_event.body_layout.addWidget(self.provider_readonly_label)
 
         folder_row = QHBoxLayout()
         folder_row.setSpacing(SPACE["sm"])
@@ -183,6 +196,8 @@ class Stage2View(QWidget):
         self.organiser_field = TextField("Organiser", "Organiser (optional for now)")
         self.venue_field = TextField("Venue", "Venue (optional for now)")
         self.sponsors_field = TextField("Sponsors (opt)", "Sponsors (optional)")
+        # Compact bottom row — no extra dead empty space under Sponsors
+        self.sponsors_field.message_label.hide()
 
         mode_wrap = QWidget()
         mw_lay = QVBoxLayout(mode_wrap)
@@ -191,20 +206,15 @@ class Stage2View(QWidget):
         ml = QLabel("Speaker Mode")
         ml.setProperty("ssRole", "fieldLabel")
         mw_lay.addWidget(ml)
-        r_row = QHBoxLayout()
-        self.radio_single = QRadioButton("One speaker")
-        self.radio_panel = QRadioButton("Multiple speakers")
-        self.radio_single.setChecked(True)
-        self.mode_group = QButtonGroup(self)
-        self.mode_group.addButton(self.radio_single)
-        self.mode_group.addButton(self.radio_panel)
-        r_row.addWidget(self.radio_single)
-        r_row.addWidget(self.radio_panel)
-        r_row.addStretch(1)
-        mw_lay.addLayout(r_row)
-        mw_spacer = QLabel("")
-        mw_spacer.setFixedHeight(18)
-        mw_lay.addWidget(mw_spacer)
+        self.speaker_mode_seg = SegmentedControl(
+            [("One speaker", "single"), ("Multiple speakers", "panel")],
+            initial="single",
+        )
+        # Keep radio compatibility attributes for tests/controllers
+        self.radio_single = self.speaker_mode_seg._buttons["single"]
+        self.radio_panel = self.speaker_mode_seg._buttons["panel"]
+        mw_lay.addWidget(self.speaker_mode_seg, 0, Qt.AlignmentFlag.AlignLeft)
+        mw_lay.addStretch(1)
 
         grid.addWidget(self.name_field, 0, 0)
         grid.addWidget(self.date_field, 0, 1)
@@ -216,7 +226,7 @@ class Stage2View(QWidget):
 
         self.warning_label = QLabel("")
         self.warning_label.setProperty("ssRole", "errorText")
-        self.warning_label.setFixedHeight(18)  # Reserved slot — zero layout jumping
+        self.warning_label.setFixedHeight(16)  # Compact reserved slot — zero layout jumping
         c_event.body_layout.addWidget(self.warning_label)
         lay.addWidget(c_event)
 
@@ -230,8 +240,9 @@ class Stage2View(QWidget):
         self.status_banner = Banner("Ready. Select an event folder, enter Name and Date, then dry-run before moving.", "info")
         c_media.body_layout.addWidget(self.status_banner)
 
-        # Conditional calm manifest recovery bar
+        # Reserved-height calm manifest recovery bar (zero button layout jump when appearing/disappearing)
         self.notice_bar = QWidget()
+        self.notice_bar.setFixedHeight(40)
         nb_lay = QHBoxLayout(self.notice_bar)
         nb_lay.setContentsMargins(0, 0, 0, 0)
         nb_lay.setSpacing(SPACE["sm"])
@@ -247,7 +258,9 @@ class Stage2View(QWidget):
         nb_lay.addWidget(self.btn_relink)
         nb_lay.addWidget(self.btn_open_other)
         nb_lay.addWidget(self.btn_start_new)
-        self.notice_bar.hide()
+        self.btn_relink.hide()
+        self.btn_open_other.hide()
+        self.btn_start_new.hide()
         c_media.body_layout.addWidget(self.notice_bar)
 
         self.progress_bar = ProgressBar("Idle")
@@ -294,9 +307,10 @@ class Stage2View(QWidget):
 
         self.btn_detect = PrimaryButton("Detect Sessions & Assign Photos")
         self.btn_detect.clicked.connect(self.run_detect_sessions)
-        self.btn_enroll = SecondaryButton("Enroll Voice Profile")
-        self.btn_enroll.setEnabled(False)
-        self.btn_enroll.setToolTip("Coming in Q4. Use the classic app for now.")
+        self.btn_enroll = SecondaryButton("Enroll Voice Profile...")
+        self.btn_enroll.setEnabled(True)
+        self.btn_enroll.setToolTip("Enroll a speaker voice profile into Vault v2 (requires unlocked vault).")
+        self.btn_enroll.clicked.connect(lambda: self._on_enroll_requested() if self._on_enroll_requested else None)
         self.btn_save = PrimaryButton("Save Manifest (manifest.json)")
         self.btn_save.clicked.connect(self.run_save_manifest)
         ctrl_row.addWidget(self.btn_detect)
@@ -341,7 +355,7 @@ class Stage2View(QWidget):
     # ------------------------------------------------------------------
 
     def _speaker_mode(self) -> str:
-        return "panel" if self.radio_panel.isChecked() else "single"
+        return self.speaker_mode_seg.value() or "single"
 
     def _is_ready(self) -> bool:
         return required_fields_ready(self.folder_field.text(), self.name_field.text(), self.date_field.text())
@@ -381,13 +395,13 @@ class Stage2View(QWidget):
         self.btn_detect.setEnabled(ready and self._has_videos)
         # Save Manifest is NEVER blocked by manifest notice!
         self.btn_save.setEnabled(can_save_manifest(ready, bool(self.sessions)))
-        # Enroll Voice Profile stays disabled until Q4
-        self.btn_enroll.setEnabled(False)
+        # Enroll Voice Profile is live in Q4
+        self.btn_enroll.setEnabled(self._on_enroll_requested is not None)
 
     def _hide_notice(self) -> None:
         self._manifest_unresolved = False
         self._conflict_info = None
-        self.notice_bar.hide()
+        self.notice_label.setText("")
         self.btn_relink.hide()
         self.btn_open_other.hide()
         self.btn_start_new.hide()
@@ -401,7 +415,6 @@ class Stage2View(QWidget):
         self.status_banner.set_message(msg, "warn")
         self.notice_label.setText(f"Previous path: {stored}")
         self.btn_relink.show()
-        self.notice_bar.show()
         self._refresh_button_states()
 
     def _show_other_event_notice(self, info: dict) -> None:
@@ -416,7 +429,6 @@ class Stage2View(QWidget):
         if stored and os.path.isdir(stored):
             self.btn_open_other.show()
         self.btn_start_new.show()
-        self.notice_bar.show()
         self._refresh_button_states()
 
     # ------------------------------------------------------------------
@@ -459,7 +471,7 @@ class Stage2View(QWidget):
         start = self.controller.events_root if os.path.isdir(self.controller.events_root) else os.getcwd()
         chosen = QFileDialog.getExistingDirectory(self, "Select Event Root Folder", start)
         if chosen:
-            self.load_event_folder(chosen)
+            self.load_event_folder(os.path.normpath(chosen))
 
     def _on_scan_events(self) -> None:
         self._submit(self.controller.worker_scan_events, on_result=self._show_scan_picker)
@@ -486,12 +498,26 @@ class Stage2View(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted and lb.currentItem():
             self.load_event_folder(os.path.join(self.controller.events_root, lb.currentItem().text()))
 
-    def load_event_folder(self, event_root: str) -> AsyncTask:
+    def load_event_folder(self, event_root: str, _from_context: bool = False) -> AsyncTask:
         self._hide_notice()
         self.current_preview = None
-        self.folder_field.setText(event_root)
-        self._update_resolved_paths(event_root)
-        return self._submit(self.controller.worker_load_event, event_root, on_result=self._on_event_loaded)
+        display_root = os.path.normpath(event_root.strip()) if event_root.strip() else ""
+        self.folder_field.setText(display_root)
+        self._update_resolved_paths(display_root)
+        if display_root and not _from_context and self.event_context is not None:
+            self._suppress_ctx_sync = True
+            try:
+                self.event_context.set_current_event(display_root, source="stage2")
+            finally:
+                self._suppress_ctx_sync = False
+        return self._submit(self.controller.worker_load_event, display_root, on_result=self._on_event_loaded)
+
+    def _on_context_event_changed(self, event_root: str, _event_name: str, source: str) -> None:
+        if source == "stage2" or self._suppress_ctx_sync or not event_root:
+            return
+        cur = os.path.normcase(self.folder_field.text().strip()) if self.folder_field.text().strip() else ""
+        if cur != os.path.normcase(event_root):
+            self.load_event_folder(event_root, _from_context=True)
 
     def _on_event_loaded(self, payload: Dict) -> None:
         self._data_exists = bool(payload.get("data_exists"))
@@ -677,6 +703,16 @@ class Stage2View(QWidget):
             self._hide_notice()
             self.status_banner.set_message(f"Manifest saved to {res['manifest_path']}", "success")
             self._toast_cb("Manifest saved.")
+            if self.event_context is not None and self.folder_field.text().strip():
+                self._suppress_ctx_sync = True
+                try:
+                    self.event_context.set_current_event(
+                        self.folder_field.text().strip(),
+                        event_name=ev.event_name,
+                        source="stage2",
+                    )
+                finally:
+                    self._suppress_ctx_sync = False
             self._refresh_button_states()
 
         return self._submit(

@@ -29,6 +29,10 @@ class ModelInfo:
     description: str
     rate_limit_note: str = ""
     function_id: str = ""
+    max_request_seconds: Optional[float] = None
+    max_request_bytes: Optional[int] = None
+    is_retired: bool = False
+    retired_note: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +97,20 @@ MODELS_CATALOG: Dict[str, ModelInfo] = {
         rate_limit_clip_threshold_sec=3600.0,
         description="769M parameters · ~3.5 GB VRAM. Production quality for technical terminology.",
     ),
+    "whisper-large-v3-turbo": ModelInfo(
+        id="whisper-large-v3-turbo",
+        name="Whisper Large v3 Turbo (Local)",
+        provider="local",
+        engine_type="whisper",
+        vram_mb=3200,
+        fits_4gb_gpu=True,
+        is_active=True,
+        is_disabled_template=False,
+        speed_factor=6.0,
+        cost_per_minute_usd=0.0,
+        rate_limit_clip_threshold_sec=3600.0,
+        description="809M parameters · ~3.2 GB VRAM. Fast, high-accuracy local multilingual fallback (nothing sent to cloud).",
+    ),
 
     # --- Cloud Engines (NVIDIA Hosted) ---
     "nvidia/parakeet-tdt-0.6b-v2": ModelInfo(
@@ -110,10 +128,12 @@ MODELS_CATALOG: Dict[str, ModelInfo] = {
         description="0.6B parameters · Cloud Riva streaming. 15-20x real-time decoding.",
         rate_limit_note="NVIDIA Cloud streaming connection recommended for clips under 10 minutes. Longer clips chunk automatically.",
         function_id="d3fe9151-442b-4204-a70d-5fcc597fd610",
+        max_request_seconds=120.0,
+        max_request_bytes=3_900_000,
     ),
     "nvidia/parakeet-ctc-1.1b": ModelInfo(
         id="nvidia/parakeet-ctc-1.1b",
-        name="NVIDIA Parakeet TDT 0.6B v2 (Cloud Riva)",
+        name="NVIDIA Parakeet CTC 1.1B (Cloud Riva, Legacy)",
         provider="nvidia",
         engine_type="parakeet",
         vram_mb=0,
@@ -123,9 +143,13 @@ MODELS_CATALOG: Dict[str, ModelInfo] = {
         speed_factor=18.0,
         cost_per_minute_usd=0.003,
         rate_limit_clip_threshold_sec=600.0,
-        description="0.6B parameters · Cloud Riva streaming. 15-20x real-time decoding.",
-        rate_limit_note="NVIDIA Cloud streaming connection recommended for clips under 10 minutes. Longer clips chunk automatically.",
+        description="Legacy alias superseded by Parakeet TDT 0.6B v2.",
+        rate_limit_note="Retired legacy model; superseded by NVIDIA Parakeet TDT 0.6B v2.",
         function_id="d3fe9151-442b-4204-a70d-5fcc597fd610",
+        max_request_seconds=120.0,
+        max_request_bytes=3_900_000,
+        is_retired=True,
+        retired_note="Superseded by NVIDIA Parakeet TDT 0.6B v2.",
     ),
     "openai/whisper-large-v3": ModelInfo(
         id="openai/whisper-large-v3",
@@ -142,6 +166,8 @@ MODELS_CATALOG: Dict[str, ModelInfo] = {
         description="1550M parameters · Maximum accuracy multi-lingual cloud transcription.",
         rate_limit_note="Hosted GPU queue. Rate-limits may apply on concurrent requests > 8 minutes.",
         function_id="b702f636-f60c-4a3d-a6f4-f3568c13bd7d",
+        max_request_seconds=120.0,
+        max_request_bytes=3_900_000,
     ),
     "nvidia/nemotron-speech": ModelInfo(
         id="nvidia/nemotron-speech",
@@ -196,20 +222,104 @@ def get_all_models() -> List[ModelInfo]:
     return list(MODELS_CATALOG.values())
 
 
-def get_local_models(max_vram_mb: int = 4096) -> List[ModelInfo]:
+def get_local_models(max_vram_mb: int = 4096, include_retired: bool = False) -> List[ModelInfo]:
     """Return local Whisper models compatible with the available VRAM ceiling."""
     return [
         m for m in MODELS_CATALOG.values()
-        if m.provider == "local" and m.vram_mb <= max_vram_mb and m.is_active
+        if m.provider == "local"
+        and m.vram_mb <= max_vram_mb
+        and m.is_active
+        and (include_retired or not m.is_retired)
     ]
 
 
-def get_cloud_models(include_templates: bool = True) -> List[ModelInfo]:
-    """Return cloud models, optionally including disabled preview templates."""
+def get_cloud_models(include_templates: bool = True, include_retired: bool = False) -> List[ModelInfo]:
+    """Return cloud models, optionally including disabled preview templates or retired entries."""
     return [
         m for m in MODELS_CATALOG.values()
-        if m.provider == "nvidia" and (include_templates or m.is_active)
+        if m.provider == "nvidia"
+        and (include_templates or m.is_active)
+        and (include_retired or not m.is_retired)
     ]
+
+
+def _read_dotenv_value(var_name: str, project_root: Optional[str] = None) -> str:
+    """Read a non-secret or override key from os.environ first, then Build\\.env."""
+    env_val = os.environ.get(var_name, "").strip()
+    if env_val:
+        return env_val
+    root = project_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env_file = os.path.join(root, ".env")
+    if os.path.isfile(env_file):
+        try:
+            with open(env_file, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() == var_name:
+                        return v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return ""
+
+
+def _model_env_key(model_id: str, suffix: str) -> str:
+    import re as _re
+
+    norm = _re.sub(r"[^A-Za-z0-9]+", "_", (model_id or "").upper()).strip("_")
+    return f"{norm}_{suffix}"
+
+
+def get_model_function_id_override(model_id: str, project_root: Optional[str] = None) -> str:
+    """Optional Build\\.env / env override for a model's NVIDIA NVCF function ID."""
+    keys = [_model_env_key(model_id, "FUNCTION_ID")]
+    low = (model_id or "").lower()
+    if "whisper" in low:
+        keys.append("NVIDIA_WHISPER_FUNCTION_ID")
+    elif "parakeet" in low:
+        keys.append("NVIDIA_PARAKEET_FUNCTION_ID")
+    for k in keys:
+        val = _read_dotenv_value(k, project_root=project_root)
+        if val:
+            return val
+    return ""
+
+
+def get_model_endpoint_override(model_id: str, project_root: Optional[str] = None) -> str:
+    """Optional Build\\.env / env override for a model's endpoint URI."""
+    keys = [_model_env_key(model_id, "ENDPOINT")]
+    low = (model_id or "").lower()
+    if "whisper" in low:
+        keys.append("NVIDIA_WHISPER_ENDPOINT")
+    elif "parakeet" in low:
+        keys.append("NVIDIA_PARAKEET_ENDPOINT")
+    for k in keys:
+        val = _read_dotenv_value(k, project_root=project_root)
+        if val:
+            return val
+    return ""
+
+
+def estimate_chunk_count(model_id: str, duration_sec: float) -> int:
+    """Return number of cloud request chunks for duration_sec (1 if unlimited or within limit)."""
+    m = get_model(model_id)
+    if not m or not m.max_request_seconds or duration_sec <= m.max_request_seconds:
+        return 1
+    import math as _math
+
+    target = max(10.0, float(m.max_request_seconds) - 10.0)
+    return max(1, int(_math.ceil(float(duration_sec) / target)))
+
+
+def format_chunk_plan_info(model_id: str, duration_sec: float) -> str:
+    """Calm user-facing chunking info line for long clips (never disables selection)."""
+    m = get_model(model_id)
+    if not m or not m.max_request_seconds or duration_sec <= m.max_request_seconds:
+        return ""
+    n = estimate_chunk_count(model_id, duration_sec)
+    return f"This clip will be sent in {n} chunks (max {int(m.max_request_seconds)} s per request)."
 
 
 def check_rate_limit_warning(model_id: str, duration_sec: float) -> Optional[str]:

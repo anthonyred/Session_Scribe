@@ -182,11 +182,13 @@ def test_stage2_view_rules_tooltips_and_gating(qtbot, tmp_path):
     win.show()
     qtbot.waitExposed(win)
 
-    # Without --demo, Stage 2 opens for real (not placeholder) and Stage 3 stays placeholder
-    s2 = win._created_pages[0]
+    # Without --demo, Stage 2 opens for real (not placeholder) and Stage 3 stays placeholder.
+    # In Q4, Enroll Voice Profile is LIVE when wired via MainWindow.
+    s2_idx = next(i for i, sp in win._tab_specs.items() if sp.key == "stage2")
+    s2 = win._created_pages[s2_idx]
     assert isinstance(s2, Stage2View)
-    assert not s2.btn_enroll.isEnabled()
-    assert s2.btn_enroll.toolTip() == "Coming in Q4. Use the classic app for now."
+    assert s2.btn_enroll.isEnabled()
+    assert "Vault v2" in s2.btn_enroll.toolTip()
 
     # Date blur hint + zero height jump
     h0 = s2.date_field.height()

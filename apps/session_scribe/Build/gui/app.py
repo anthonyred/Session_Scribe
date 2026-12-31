@@ -22,7 +22,12 @@ APP_USER_MODEL_ID = "SessionScribe.App"
 if sys.platform == "win32":
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        from ctypes import wintypes
+
+        _aumid_fn = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+        _aumid_fn.argtypes = [wintypes.LPCWSTR]
+        _aumid_fn.restype = ctypes.c_long
+        _aumid_fn(APP_USER_MODEL_ID)
     except Exception:
         pass
 
@@ -467,6 +472,7 @@ class SessionScribeApp(tk.Tk):
         self.vault_menu.add_command(label="Lock / Unlock Vault", command=self.vault_chip._toggle_or_prompt)
         self.vault_menu.add_command(label="Enroll Voice Profile...", command=self._on_enroll_voice_click)
         self.vault_menu.add_command(label="Event Speaker Roster...", command=self._open_event_roster_from_menu)
+        self.vault_menu.add_command(label="Manage APIs in new app...", command=self._launch_qt_manage_apis)
         self.vault_menu.add_separator()
         self.vault_menu.add_command(label="Quarantined Profiles (24h Hold)...", command=self._open_quarantine_manager_from_menu)
         self.vault_menu.add_command(label="Change Passphrase...", command=self._open_change_passphrase_from_menu)
@@ -573,6 +579,7 @@ class SessionScribeApp(tk.Tk):
             vault_menu.add_command(label="Lock / Unlock Vault", command=self.vault_chip._toggle_or_prompt)
             vault_menu.add_command(label="Enroll Voice Profile...", command=self._on_enroll_voice_click)
             vault_menu.add_command(label="Event Speaker Roster...", command=self._open_event_roster_from_menu)
+            vault_menu.add_command(label="Manage APIs in new app...", command=self._launch_qt_manage_apis)
             vault_menu.add_separator()
             vault_menu.add_command(label="Quarantined Profiles (24h Hold)...", command=self._open_quarantine_manager_from_menu)
             vault_menu.add_command(label="Change Passphrase...", command=self._open_change_passphrase_from_menu)
@@ -861,6 +868,11 @@ class SessionScribeApp(tk.Tk):
         dlg = VoiceProfileEnrollmentDialog(self, mgr)
         self.wait_window(dlg)
         self.vault_chip.refresh()
+
+    def _launch_qt_manage_apis(self):
+        from gui.providers_dialog import launch_qt_providers_manager
+
+        launch_qt_providers_manager()
 
     def _open_event_roster_from_menu(self):
         """Open Event Speaker Roster dialog from menu."""

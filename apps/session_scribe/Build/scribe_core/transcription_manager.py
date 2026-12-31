@@ -8,6 +8,7 @@ import hashlib
 import os
 import sys
 import json
+import re
 import time
 import subprocess
 from datetime import datetime
@@ -16,6 +17,14 @@ from typing import List, Dict, Callable, Optional, Any
 from .session_grouper import SessionInfo, ClipInfo
 from .subprocess_utils import popen_hidden
 from .voice_vault import require_unlocked_vault
+
+
+def _mask_secrets(text: str) -> str:
+    if not text:
+        return ""
+    masked = re.sub(r"nvapi-[A-Za-z0-9_\-]{6,}", "nvapi-***REDACTED***", text)
+    masked = re.sub(r"hf_[A-Za-z0-9_\-]{6,}", "hf_***REDACTED***", masked)
+    return masked
 
 
 def _glossary_hash(text: str) -> str:
@@ -131,25 +140,35 @@ class TranscriptionManager:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         env: Optional[Dict[str, str]] = None,
         vault: Optional[Any] = None,
+        stdin_keys: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Executes worker subprocess synchronously, streaming stdout progress events.
-        Can be called inside a background thread.
+        When *stdin_keys* is provided, API keys are transmitted strictly over a
+        one-line stdin handshake (never via argv, environment variables, or disk).
         """
         active_vault = vault if vault is not None else self.vault
         if active_vault is not None:
             require_unlocked_vault(active_vault, action="starting transcription")
         self._is_cancelled = False
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         worker_script = os.path.join(os.path.dirname(__file__), "transcribe_worker.py")
 
         cmd = [
             self.python_bin,
             worker_script,
             "--job-config",
-            job_config_path
+            job_config_path,
         ]
+        if stdin_keys:
+            cmd.append("--key-stdin")
 
         child_env = os.environ.copy()
+        existing_pp = child_env.get("PYTHONPATH", "")
+        child_env["PYTHONPATH"] = (
+            f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else project_root
+        )
+        child_env.setdefault("PYTHONUNBUFFERED", "1")
         try:
             from . import hf_preflight
             tok = hf_preflight.get_hf_token()
@@ -159,17 +178,35 @@ class TranscriptionManager:
             pass
         if env:
             child_env.update(env)
+        # Never leak API keys via env when using the stdin handshake
+        if stdin_keys:
+            for k in ("OPENAI_API_KEY", "GROQ_API_KEY", "DEEPGRAM_API_KEY", "NVIDIA_API_KEY"):
+                child_env.pop(k, None)
 
         self.current_process = popen_hidden(
             cmd,
+            stdin=subprocess.PIPE if stdin_keys else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            cwd=project_root,
             env=child_env,
         )
+        if stdin_keys and self.current_process.stdin is not None:
+            try:
+                payload = json.dumps({"api_keys": stdin_keys}) + "\n"
+                self.current_process.stdin.write(payload)
+                self.current_process.stdin.flush()
+            finally:
+                try:
+                    self.current_process.stdin.close()
+                except Exception:
+                    pass
 
         last_summary = {}
+        last_error_msg = ""
+        stdout_tail: List[str] = []
 
         # Stream stdout lines
         if self.current_process.stdout:
@@ -177,22 +214,78 @@ class TranscriptionManager:
                 line_str = line.strip()
                 if not line_str:
                     continue
+                stdout_tail.append(_mask_secrets(line_str))
+                if len(stdout_tail) > 40:
+                    stdout_tail.pop(0)
                 try:
                     event = json.loads(line_str)
-                    if event.get("type") == "finished":
+                    etype = event.get("type")
+                    if etype == "finished":
                         last_summary = event
+                    elif etype == "error" and event.get("message"):
+                        last_error_msg = _mask_secrets(str(event.get("message")))
                     if progress_callback:
                         progress_callback(event)
                 except json.JSONDecodeError:
                     if progress_callback:
-                        progress_callback({"type": "raw_log", "message": line_str})
+                        progress_callback({"type": "raw_log", "message": _mask_secrets(line_str)})
 
         _, stderr = self.current_process.communicate()
         exit_code = self.current_process.returncode
         self.current_process = None
 
         if exit_code != 0 and not last_summary:
-            raise RuntimeError(f"Transcription worker failed with exit code {exit_code}: {stderr}")
+            clean_stderr = _mask_secrets((stderr or "").strip())
+            # Separate benign Python warnings from real stderr error/traceback lines
+            err_lines: List[str] = []
+            warn_lines: List[str] = []
+            raw_lines = [ln.strip() for ln in clean_stderr.splitlines() if ln.strip()]
+            i = 0
+            while i < len(raw_lines):
+                ln = raw_lines[i]
+                low = ln.lower()
+                is_warn = any(
+                    k in low
+                    for k in (
+                        "userwarning:",
+                        "futurewarning:",
+                        "deprecationwarning:",
+                        "flash attention",
+                        "triton kernels",
+                        "falling back to a slower",
+                        "dtw implementation",
+                        "median kernel",
+                        "sdp_utils.cpp",
+                    )
+                )
+                if is_warn:
+                    warn_lines.append(ln)
+                    # Skip indented warning source line right below warnings.warn(...)
+                    if i + 1 < len(raw_lines) and (
+                        "warnings.warn(" in raw_lines[i + 1].lower()
+                        or "scaled_dot_product_attention(" in raw_lines[i + 1].lower()
+                    ):
+                        warn_lines.append(raw_lines[i + 1])
+                        i += 1
+                else:
+                    err_lines.append(ln)
+                i += 1
+
+            real_stderr = "\n".join(err_lines).strip()
+            reason = last_error_msg or real_stderr
+            if not reason and stdout_tail:
+                reason = stdout_tail[-1]
+            if not reason:
+                if warn_lines:
+                    reason = (
+                        f"Worker exited with code {exit_code} after emitting warnings only "
+                        f"(no traceback captured; check log file)."
+                    )
+                else:
+                    reason = f"Worker exited with code {exit_code} without diagnostic output (check log file)."
+            elif real_stderr and last_error_msg and real_stderr not in last_error_msg:
+                reason = f"{last_error_msg} | stderr: {real_stderr[-500:]}"
+            raise RuntimeError(f"Transcription worker failed with exit code {exit_code}: {reason}")
 
         # Clean up config file
         if os.path.exists(job_config_path):

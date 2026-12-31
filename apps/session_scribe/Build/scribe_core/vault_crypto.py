@@ -346,7 +346,11 @@ def zero_buffer(buf: Any) -> None:
             ctypes.memset(ctypes.byref(buf), 0, ctypes.sizeof(buf))
     except Exception:
         pass
-    gc.collect()
+    # Only trigger GC on the main thread; calling gc.collect() inside worker threads
+    # can finalize Tk/Tcl or Qt C++ objects off-thread and cause access violations.
+    import threading as _threading
+    if _threading.current_thread() is _threading.main_thread():
+        gc.collect()
 
 
 # ----------------------------------------------------------------------

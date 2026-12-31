@@ -95,8 +95,8 @@ QTabBar {{
 QTabBar::tab {{
     background-color: transparent;
     color: {p['tab_unselected_fg']};
-    padding: {SPACE['sm'] + 2}px {SPACE['lg']}px;
-    margin-right: {SPACE['xs']}px;
+    padding: {SPACE['sm']}px {SPACE['md']}px;
+    margin-right: 2px;
     border: none;
     border-bottom: 3px solid transparent;
     font-weight: 500;
@@ -111,7 +111,39 @@ QTabBar::tab:selected {{
 }}
 QTabBar::tab:focus {{
     outline: none;
-    border-top: 2px solid {p['border_focus']};
+    background-color: {p['row_hover']};
+    border-bottom: 3px solid {p['tab_underline']};
+}}
+
+/* Segmented Control (clearly visible selected state) */
+QPushButton[ssRole="seg"] {{
+    background-color: {p['card_bg']};
+    color: {p['text_secondary']};
+    border: 1px solid {p['btn_border']};
+    border-radius: 6px;
+    padding: {SPACE['xs'] + 1}px {SPACE['md'] + 4}px;
+    font-weight: 500;
+    min-height: 22px;
+    min-width: 72px;
+}}
+QPushButton[ssRole="seg"]:hover {{
+    background-color: {btn_hover_secondary};
+    color: {p['text_primary']};
+}}
+QPushButton[ssRole="seg"]:checked {{
+    background-color: {p['primary_btn']};
+    color: #FFFFFF;
+    border: 1px solid {p['primary_btn']};
+    font-weight: 600;
+}}
+QPushButton[ssRole="seg"]:focus {{
+    border: 2px solid {p['border_focus']};
+    padding: {SPACE['xs']}px {SPACE['md'] + 3}px;
+}}
+QPushButton[ssRole="seg"]:disabled {{
+    background-color: {p['disabled_bg']};
+    color: {p['disabled_fg']};
+    border-color: {p['border']};
 }}
 
 /* Card */
@@ -220,20 +252,32 @@ QPushButton[ssRole="danger"]:disabled {{
 }}
 
 /* Inputs */
-QLineEdit, QComboBox {{
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {{
     background-color: {p['input_bg']};
     color: {p['text_primary']};
     border: 1px solid {p['input_border']};
     border-radius: {RADIUS['input']}px;
-    padding: {SPACE['xs'] + 2}px {SPACE['sm']}px;
+    padding: 5px {SPACE['sm']}px;
+    min-height: {int(round(22 * s))}px;
     selection-background-color: {p['row_sel_bg']};
     selection-color: {p['row_sel_fg']};
 }}
-QLineEdit:hover, QComboBox:hover {{
+QScrollArea, QScrollArea > QWidget > QWidget {{
+    background-color: {p['app_bg']};
+    border: none;
+}}
+QSpinBox QLineEdit, QDoubleSpinBox QLineEdit {{
+    border: none;
+    background: transparent;
+    padding: 0px;
+    min-height: 0px;
+}}
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
     border-color: {p['btn_border']};
 }}
-QLineEdit:focus, QComboBox:focus {{
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border: 2px solid {p['border_focus']};
+    padding: 4px {SPACE['sm'] - 1}px;
 }}
 QLineEdit[ssInvalid="true"] {{
     border: 2px solid {p['error_fg']};
@@ -337,16 +381,38 @@ QProgressBar::chunk {{
     border-radius: 4px;
 }}
 
-/* Table View (virtualized QAbstractTableModel) */
+/* Table View (virtualized QAbstractTableModel) — continuous soft-accent selected row */
 QTableView {{
     background-color: {p['row_even']};
     alternate-background-color: {p['row_odd']};
     color: {p['text_primary']};
     border: 1px solid {p['border']};
     border-radius: {RADIUS['input']}px;
-    gridline-color: {p['border']};
+    gridline-color: transparent;
+    outline: 0;
     selection-background-color: {p['row_sel_bg']};
     selection-color: {p['row_sel_fg']};
+}}
+QTableView::item {{
+    padding: 4px {SPACE['sm']}px;
+    border: none;
+    border-bottom: 1px solid {p['border']};
+}}
+QTableView::item:hover {{
+    background-color: {p['row_hover']};
+}}
+QTableView::item:selected {{
+    background-color: {p['row_sel_bg']};
+    color: {p['row_sel_fg']};
+    border: none;
+}}
+QTableView::item:selected:hover {{
+    background-color: {p['row_sel_bg']};
+    color: {p['row_sel_fg']};
+}}
+QTableView::item:focus {{
+    border: none;
+    outline: 0;
 }}
 QHeaderView::section {{
     background-color: {p['table_header_bg']};

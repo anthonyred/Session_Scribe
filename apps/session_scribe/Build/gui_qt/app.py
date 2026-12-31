@@ -28,7 +28,12 @@ from .views.main_window import MainWindow
 def _set_app_user_model_id() -> None:
     if sys.platform == "win32":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+            from ctypes import wintypes
+
+            fn = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+            fn.argtypes = [wintypes.LPCWSTR]
+            fn.restype = ctypes.c_long
+            fn(APP_USER_MODEL_ID)
         except Exception:
             pass
 
@@ -37,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     parser = argparse.ArgumentParser(description="Session Scribe (PySide6 Qt Shell)")
     parser.add_argument("--demo", action="store_true", help="Open the Phase Q1 design-system & performance demo tab.")
+    parser.add_argument("--providers", action="store_true", help="Open directly on the APIs & Providers tab.")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -50,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     get_cached_logo_pixmap(72)
 
     tm = ThemeManager()
-    win = MainWindow(theme_manager=tm, demo=args.demo)
+    win = MainWindow(theme_manager=tm, demo=args.demo, open_providers=args.providers)
     tm.apply(app, win)
     win.show()
     app.processEvents()
